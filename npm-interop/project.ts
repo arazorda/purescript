@@ -13,6 +13,7 @@ export interface ResolutionError {
 interface VerifiedImport {
   specifier: string
   types: string
+  url: string
   file: string
   root: string
 }
@@ -71,7 +72,8 @@ function resolveAtRuntime(parent: string, specifiers: readonly string[]): Runtim
   const worker = new Worker(new URL(`data:text/javascript,${encodeURIComponent(runtimeResolver)}`), {
     workerData: { port: port2, signal, parent, specifiers },
     transferList: [port2],
-    execArgv: [...conditions, "--experimental-import-meta-resolve"],
+    // Keep the path before realpath so a cache hit can follow changed links.
+    execArgv: [...conditions, "--experimental-import-meta-resolve", "--preserve-symlinks"],
     stdout: true,
     stderr: true,
   })
@@ -86,7 +88,7 @@ function resolveAtRuntime(parent: string, specifiers: readonly string[]): Runtim
   }
 }
 
-function manifest(dir: string): { name?: string, version?: string } | undefined {
+function manifest(dir: string): { name?: string, version?: string, exports?: unknown } | undefined {
   try {
     return JSON.parse(fs.readFileSync(path.join(dir, "package.json"), "utf8"))
   } catch {
@@ -131,16 +133,34 @@ function verifyImport(specifier: string, typesFile: string | undefined, result: 
   if ("error" in result) return fail(`Node.js cannot resolve it from ${from}: ${result.error}`)
   if (!result.url.startsWith("file:")) return fail(`Node.js loads ${result.url} instead`)
   const runtimeFile = fileURLToPath(result.url)
-  if (!/\.[cm]?js$/.test(runtimeFile)) return fail(`Node.js loads ${runtimeFile}, which is not JavaScript`)
+  const file = realpath(runtimeFile)
+  if (!/\.[cm]?js$/.test(file)) return fail(`Node.js loads ${file}, which is not JavaScript`)
   if (!fs.statSync(runtimeFile, { throwIfNoEntry: false })?.isFile()) {
     return fail(`its JavaScript ${runtimeFile} is missing`)
   }
-  const file = realpath(runtimeFile)
   const typesRoot = packageRoot(types)
   const runtimeRoot = packageRoot(file)
   if (!typesRoot || !runtimeRoot) return fail(`cannot identify both packages for ${runtimeFile} and ${types}`)
   if (typesRoot !== runtimeRoot) return fail(`Node.js loads ${describeRoot(runtimeRoot)} instead of ${describeRoot(typesRoot)} from ${from}`)
-  return { specifier, types, file, root: runtimeRoot }
+  return { specifier, types, url: result.url, file, root: runtimeRoot }
+}
+
+// For bare packages with an exports map, Node chooses the target solely
+// from the manifest and conditions. Reuse its URL only if TS tracked that
+// manifest and the same install is still nearest. Legacy main resolution
+// can change when a file appears, so let Node repeat it.
+function reusableExport({ specifier, url }: VerifiedImport, from: string, probes: Probe[]): boolean {
+  if (!/^(?:@[\w.-]+\/)?[\w-][\w.-]*$/.test(specifier)) return false
+  const file = fileURLToPath(url)
+  for (let dir = from; ; dir = path.dirname(dir)) {
+    const pkg = path.join(dir, "node_modules", specifier)
+    if (disk.directory(pkg)) {
+      const json = path.join(pkg, "package.json")
+      return file.startsWith(pkg + path.sep) && probes.some(([kind, name, value]) =>
+        kind === "read" && name === json && value !== null) && manifest(pkg)?.exports != null
+    }
+    if (path.dirname(dir) === dir) return false
+  }
 }
 
 const maxCharacters = 256 * 1024 * 1024
@@ -255,9 +275,11 @@ export class NpmProject {
   isCurrent({ root, probes, runtime }: ProjectSnapshot): boolean {
     if (!probes.every(([kind, name, answer]) => fingerprint(disk[kind](name)) === answer)) return false
     if (!runtime.length) return true
-    const results = resolveAtRuntime(pathToFileURL(root).href, runtime.map(entry => entry.specifier))
+    const from = path.dirname(root)
+    const results = runtime.every(entry => reusableExport(entry, from, probes))
+      ? runtime : resolveAtRuntime(pathToFileURL(root).href, runtime.map(entry => entry.specifier))
     return runtime.every(({ specifier, types, file, root: pkg }, i) => {
-      const verified = verifyImport(specifier, types, results[i]!, path.dirname(root))
+      const verified = verifyImport(specifier, types, results[i]!, from)
       return !("message" in verified) && verified.types === types && verified.file === file && verified.root === pkg
     })
   }

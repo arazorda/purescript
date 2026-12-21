@@ -208,13 +208,17 @@ test("misses when the runtime JavaScript is deleted or retargeted", t => {
   const root = fixture(t)
   const alpha = path.join(root, "node_modules/alpha")
   writeAlpha(alpha)
-  const { snapshot } = capture(new NpmProject(), path.join(root, "output/A"))
+  // Keep the first target alive. A cache keyed by its physical path
+  // alone would miss both deletion and retargeting of the export link.
   const runtime = path.join(alpha, "index.js")
+  fs.renameSync(runtime, path.join(alpha, "original.js"))
+  fs.symlinkSync("original.js", runtime)
+  const { snapshot } = capture(new NpmProject(), path.join(root, "output/A"))
+  assert.equal(current(snapshot), true)
 
-  // Declarations are unchanged, so only Node.js resolution notices.
   fs.rmSync(runtime)
   assert.equal(current(snapshot), false)
-  write(runtime, `export { hello } from "./more.js"\n`)
+  fs.symlinkSync("original.js", runtime)
   assert.equal(current(snapshot), true)
 
   // The same path now leads into another package.
