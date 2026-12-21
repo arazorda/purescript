@@ -32,6 +32,7 @@ import Language.PureScript.Make.Cache (CacheDb, CacheInfo, checkChanged)
 import Language.PureScript.Names (ModuleName)
 import Language.PureScript.Sugar.Names.Env (Env, primEnv)
 import System.Directory (getCurrentDirectory)
+import System.Info (arch, os)
 
 -- | The BuildPlan tracks information about our build progress, and holds all
 -- prebuilt modules for incremental builds.
@@ -138,7 +139,11 @@ construct
   -> m (BuildPlan, CacheDb)
 construct MakeActions{..} cacheDb (sorted, graph) = do
   let sortedModuleNames = map (getModuleName . CST.resPartial) sorted
-  rebuildStatuses <- A.forConcurrently sortedModuleNames getRebuildStatus
+  -- On Apple Silicon with GHC 9.8.4, concurrent externs reads can crash
+  -- in stg_ap_p_info during warm builds. Keep module compilation parallel.
+  rebuildStatuses <- if arch == "aarch64" && os == "darwin"
+    then traverse getRebuildStatus sortedModuleNames
+    else A.forConcurrently sortedModuleNames getRebuildStatus
   let prebuilt =
         foldl' collectPrebuiltModules M.empty $
           mapMaybe (\s -> (statusModuleName s, statusRebuildNever s,) <$> statusPrebuilt s) rebuildStatuses
