@@ -37,7 +37,7 @@ The response uses the existing completion format. `module` is the package specif
 
 ## Diagnostics while typing
 
-Send source text with a `data:` prefix and the source path as `actualFile`. The server checks both declared npm imports and direct calls. It keeps the last emitted JavaScript, externs and build cache intact. A normal rebuild from a saved file emits code.
+Send source text with a `data:` prefix and the source path as `actualFile`. The server checks both declared npm imports and direct calls. It keeps the last emitted JavaScript, externs and build cache intact. A normal rebuild from a saved file emits code. The IDE uses its in-memory project and leaves `.npm-cache` alone. After a saved npm rebuild the next CLI build still validates the packages, even if the PureScript source has stayed the same.
 
 ```json
 {"command":"rebuild","params":{"actualFile":"native/Direct.purs","file":"data:module Direct where\nimport Effect (Effect)\nimport npm \"marked\" as Marked\nbad :: Effect String\nbad = Marked.parse(42, { async: false })\n"}}

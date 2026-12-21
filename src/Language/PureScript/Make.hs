@@ -168,6 +168,11 @@ make ma@MakeActions{..} ms = do
 
   (buildPlan, newCacheDb) <- BuildPlan.construct ma cacheDb (sorted, graph)
 
+  -- Node and TypeScript resolve packages from the output tree. Install its
+  -- ESM manifest before checking imports so the first build sees the same
+  -- package scope as the emitted modules and the next build.
+  writePackageJson
+
   -- Limit concurrent module builds to the number of capabilities as
   -- (by default) inferred from `+RTS -N -RTS` or set explicitly like `-N4`.
   -- This is to ensure that modules complete fully before moving on, to avoid
@@ -205,8 +210,6 @@ make ma@MakeActions{..} ms = do
   let reusable (BuildJobSucceeded CacheInputs _ _) = True
       reusable _ = False
   writeCacheDb $ Cache.removeModules (M.keysSet (M.filter (not . reusable) results)) newCacheDb
-
-  writePackageJson
 
   -- If generating docs, also generate them for the Prim modules
   outputPrimDocs

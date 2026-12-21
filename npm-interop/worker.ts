@@ -1,4 +1,6 @@
-// Compiler protocol: node --experimental-import-meta-resolve -- worker.ts --stdio
+// Compiler protocol: node --experimental-import-meta-resolve -- worker.ts --stdio [--cache-dir DIR]
+// With --cache-dir, batch responses include cache: "hit" or "miss". Editor
+// queries and standalone checks always bypass the disk cache.
 // One JSON object per UTF-8 line, with a response in the same order. The
 // one-shot CLI also accepts a single (possibly multi-line) request to EOF.
 //
@@ -38,6 +40,7 @@
 import { resolve } from "node:path"
 import { createInterface } from "node:readline"
 import { NpmProject } from "./project.ts"
+import { BatchCache } from "./cache.ts"
 import { lookupSymbols, maximumLimit, type SymbolQuery } from "./symbols.ts"
 import { text } from "node:stream/consumers"
 import { checkBatch, type Arg, type BatchRequest, type CallRequest, type Callback, type ImportRequest } from "./checker.ts"
@@ -187,19 +190,22 @@ export function parseRequest(input: string): Request {
   return parsed
 }
 
-function respond(input: string, project: NpmProject) {
+function respond(input: string, project: NpmProject, cache?: BatchCache) {
   const { directory, ...request } = parseRequest(input)
   const response = "symbols" in request
     ? lookupSymbols(project, directory, request.symbols)
-    : checkBatch(directory, request, project)
+    : cache ? cache.check(directory, request, project) : checkBatch(directory, request, project)
   process.stdout.write(JSON.stringify(response) + "\n")
 }
 
 try {
   const project = new NpmProject()
   if (process.argv[2] === "--stdio") {
+    // Only the compiler can opt in. Never accept a cache path from a query.
+    const cache = process.argv[3] === "--cache-dir" && process.argv[4]
+      ? new BatchCache(resolve(process.argv[4])) : undefined
     const lines = createInterface({ input: process.stdin, crlfDelay: Infinity })
-    for await (const line of lines) respond(line, project)
+    for await (const line of lines) respond(line, project, cache)
   } else {
     respond(await text(process.stdin), project)
   }

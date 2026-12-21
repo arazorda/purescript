@@ -712,6 +712,7 @@ function batchHost(): ts.CompilerHost {
 }
 
 interface Check {
+  program: ts.Program
   // TypeScript diagnostics, which cannot be attributed to one entry.
   diagnostics: { code: number, message: string }[]
   // Further problems and the inferred result of each entry, in entry order.
@@ -763,6 +764,7 @@ function check(directory: string, entries: readonly Entry[], host: ts.CompilerHo
   })
   return {
     diagnostics,
+    program,
     entries: results,
     emit() {
       if (references) {
@@ -792,7 +794,12 @@ const describe = ({ code, message }: { code: number, message: string }) => `TS${
  * returned with the zero-based index of the import or call that caused them;
  * anything else throws.
  */
-export function checkBatch(directory: string, request: BatchRequest, project?: NpmProject): CallBatchResult {
+export function checkBatch(
+  directory: string,
+  request: BatchRequest,
+  project?: NpmProject,
+  onChecked?: (program: ts.Program) => void,
+): CallBatchResult {
   const { imports = [], calls } = request
   const references = request.references === true
   const mixed = request.imports !== undefined && calls !== undefined
@@ -823,6 +830,9 @@ export function checkBatch(directory: string, request: BatchRequest, project?: N
       valid.forEach((entry, i) => report(entry, whole.entries[i]))
       if (errors.length) return sorted()
       const js = whole.emit()
+      // Only a successful whole batch can be reused. Diagnostic probes may
+      // have resolved just a subset of this module's imports.
+      onChecked?.(whole.program)
       if (calls === undefined) return { js }
       const results = whole.entries.filter((_, i) => valid[i]!.kind === "call").map(e => e.result!)
       const callbacks = whole.entries.flatMap(e => e.callbacks ?? [])

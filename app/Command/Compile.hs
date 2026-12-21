@@ -17,12 +17,13 @@ import Language.PureScript.CST qualified as CST
 import Language.PureScript.Errors.JSON (JSONResult(..), toJSONErrors)
 import Language.PureScript.Glob (toInputGlobs, PSCGlobs(..), warnFileTypeNotFound)
 import Language.PureScript.Make (buildMakeActionsWithNpm, inferForeignModules, runMake)
-import Language.PureScript.Make.NpmSession (withNpmSession)
+import Language.PureScript.Make.NpmSession (withNpmSession, withNpmSessionWithCache)
 import Options.Applicative qualified as Opts
 import SharedCLI qualified
 import System.Console.ANSI qualified as ANSI
 import System.Exit (exitSuccess, exitFailure)
 import System.Directory (getCurrentDirectory)
+import System.FilePath ((</>))
 import System.IO (hPutStr, stderr, stdout)
 import System.IO.UTF8 (readUTF8FilesT)
 
@@ -34,6 +35,7 @@ data PSCMakeOptions = PSCMakeOptions
   , pscmOpts         :: P.Options
   , pscmUsePrefix    :: Bool
   , pscmJSONErrors   :: Bool
+  , pscmNpmCache     :: Bool
   }
 
 -- | Arguments: verbose, use JSON, warnings, errors
@@ -69,7 +71,12 @@ compile PSCMakeOptions{..} = do
                              ]
     exitFailure
   moduleFiles <- readUTF8FilesT input
-  (makeErrors, makeWarnings) <- withNpmSession $ \session -> runMake pscmOpts $ do
+  -- Successful npm checks are kept with the output they describe. The IDE
+  -- server and library users run without a cache.
+  let withSession
+        | pscmNpmCache = withNpmSessionWithCache (pscmOutputDir </> ".npm-cache")
+        | otherwise = withNpmSession
+  (makeErrors, makeWarnings) <- withSession $ \session -> runMake pscmOpts $ do
     ms <- CST.parseModulesFromFiles id moduleFiles
     let filePathMap = M.fromList $ map (\(fp, pm) -> (P.getModuleName $ CST.resPartial pm, Right fp)) ms
     foreigns <- inferForeignModules filePathMap
@@ -103,6 +110,11 @@ noPrefix = Opts.switch $
      Opts.short 'p'
   <> Opts.long "no-prefix"
   <> Opts.help "Do not include comment header"
+
+noNpmCache :: Opts.Parser Bool
+noNpmCache = Opts.switch $
+     Opts.long "no-npm-cache"
+  <> Opts.help "Recheck every npm import without reusing successful checks from earlier builds (stored in OUTPUT/.npm-cache)"
 
 jsonErrors :: Opts.Parser Bool
 jsonErrors = Opts.switch $
@@ -152,6 +164,7 @@ pscMakeOptions = PSCMakeOptions <$> many SharedCLI.inputFile
                                 <*> options
                                 <*> (not <$> noPrefix)
                                 <*> jsonErrors
+                                <*> (not <$> noNpmCache)
 
 command :: Opts.Parser (IO ())
 command = compile <$> (Opts.helper <*> pscMakeOptions)

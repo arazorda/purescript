@@ -2,7 +2,10 @@
 --
 -- The worker is started lazily, on the first request, as
 --
--- > node --experimental-import-meta-resolve -- <worker> --stdio
+-- > node --experimental-import-meta-resolve -- <worker> --stdio [--cache-dir <directory>]
+--
+-- where @--cache-dir@ names an absolute directory in which the worker may
+-- keep successful checks between compilations ('withNpmSessionWithCache').
 --
 -- and exchanges newline-delimited JSON: one request per line on stdin, one
 -- response per line on stdout. Requests from concurrent compiler threads are
@@ -16,6 +19,7 @@
 module Language.PureScript.Make.NpmSession
   ( NpmSession
   , withNpmSession
+  , withNpmSessionWithCache
   , runNpmRequest
   ) where
 
@@ -31,6 +35,7 @@ import Data.ByteString.Lazy qualified as BL
 import Data.IORef (IORef, atomicModifyIORef', newIORef)
 import Data.Unique (Unique, newUnique)
 import Data.Word (Word8)
+import System.Directory (makeAbsolute)
 import System.Exit (ExitCode(..))
 import System.IO (BufferMode(..), Handle, hClose, hFlush, hReady, hSetBinaryMode, hSetBuffering)
 import System.Process (CreateProcess(..), ProcessHandle, StdStream(..), createProcess, getProcessExitCode, proc, terminateProcess, waitForProcess)
@@ -44,6 +49,8 @@ data NpmSession = NpmSession
   , sessionControl :: IORef Control
     -- ^ Readable without the lock, so that closing the session can stop a
     -- worker that is busy with a request.
+  , sessionWorkerArgs :: [String]
+    -- ^ Passed to every worker this session starts, after @--stdio@.
   }
 
 data State = Idle | Running Worker | Closed
@@ -81,9 +88,21 @@ data Line = Line B.ByteString Bool | EndOfOutput B.ByteString
 -- | Run an action with a session whose worker, if one was started, is stopped
 -- when the action returns or throws.
 withNpmSession :: (NpmSession -> IO a) -> IO a
-withNpmSession = bracket open close
+withNpmSession = withNpmSessionArgs []
+
+-- | Like 'withNpmSession', but the worker may reuse successful checks that it
+-- stored in the given directory during earlier compilations, and stores new
+-- ones there. The path is made absolute here. Nothing is created until the
+-- worker needs it, and no worker starts until the first request.
+withNpmSessionWithCache :: FilePath -> (NpmSession -> IO a) -> IO a
+withNpmSessionWithCache directory action = do
+  absolute <- makeAbsolute directory
+  withNpmSessionArgs ["--cache-dir", absolute] action
+
+withNpmSessionArgs :: [String] -> (NpmSession -> IO a) -> IO a
+withNpmSessionArgs args = bracket open close
   where
-  open = NpmSession <$> newMVar Idle <*> newIORef (Control False Nothing)
+  open = NpmSession <$> newMVar Idle <*> newIORef (Control False Nothing) <*> pure args
 
   close session = mask_ $ do
     -- Stop a worker that may be busy with a request, so that the request
@@ -218,7 +237,7 @@ readLine h = go 0 []
 
 launch :: NpmSession -> FilePath -> IO Worker
 launch session path = mask_ $ do
-  (mIn, mOut, mErr, ph) <- createProcess (proc "node" ["--experimental-import-meta-resolve", "--", path, "--stdio"])
+  (mIn, mOut, mErr, ph) <- createProcess (proc "node" (["--experimental-import-meta-resolve", "--", path, "--stdio"] <> sessionWorkerArgs session))
     { std_in = CreatePipe
     , std_out = CreatePipe
     , std_err = CreatePipe
