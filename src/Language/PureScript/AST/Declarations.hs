@@ -378,6 +378,15 @@ mapDataCtorFields f DataConstructorDeclaration{..} = DataConstructorDeclaration 
 traverseDataCtorFields :: Monad m => ([(Ident, SourceType)] -> m [(Ident, SourceType)]) -> DataConstructorDeclaration -> m DataConstructorDeclaration
 traverseDataCtorFields f DataConstructorDeclaration{..} = DataConstructorDeclaration dataCtorAnn dataCtorName <$> f dataCtorFields
 
+-- | What implements a foreign import
+data ForeignSource
+  = CompanionModule
+  -- | @foreign import name from "package" :: type@
+  | NpmPackage Text
+  -- | Generated for a direct npm call, and private to its module
+  | NpmAdapter
+  deriving (Show, Eq, Generic, NFData)
+
 -- |
 -- The data type of declarations
 --
@@ -418,11 +427,9 @@ data Declaration
   --
   | BindingGroupDeclaration (NEL.NonEmpty ((SourceAnn, Ident), NameKind, Expr))
   -- |
-  -- A foreign import declaration (name, type, npm package specifier).
-  -- The specifier is @Just@ for @foreign import name from "pkg" :: type@ and
-  -- @Nothing@ for an ordinary foreign import backed by a companion FFI module.
+  -- A foreign import declaration (name, type, implementation)
   --
-  | ExternDeclaration SourceAnn Ident SourceType (Maybe Text)
+  | ExternDeclaration SourceAnn Ident SourceType ForeignSource
   -- |
   -- A data type foreign import (name, kind)
   --
@@ -436,8 +443,7 @@ data Declaration
   --
   | ImportDeclaration SourceAnn ModuleName ImportDeclarationType (Maybe ModuleName)
   -- |
-  -- An npm package import (decoded package specifier, alias), from
-  -- @import npm "specifier" as Alias@
+  -- An npm package import (package specifier, alias)
   --
   | NpmImportDeclaration SourceAnn Text ModuleName
   -- |
@@ -771,7 +777,10 @@ data Expr
   -- A value with source position information
   --
   | PositionedValue SourceSpan [Comment] Expr
-  -- | Explicit zero- or multi-argument call. Single arguments parse as App.
+  -- |
+  -- An npm call with no argument or several. A single argument parses as App.
+  -- 'Language.PureScript.Make.Npm.lowerCalls' removes these before desugaring.
+  --
   | NpmCall SourceSpan NpmTarget Ident [Expr]
   deriving (Show, Generic, NFData)
 

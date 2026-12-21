@@ -1,0 +1,40 @@
+// The compiler writes one JSON request per line and reads one response per
+// line. Make/Npm.hs and Ide/Npm.hs are the other side.
+export type Request =
+  | { tag: "check", directory: string, calls: Call[] }
+  | { tag: "symbols", directory: string, specifier: string, prefix: string }
+
+export type Response = Checked | Failed | { tag: "symbols", symbols: NpmSymbol[] }
+export interface Checked { tag: "checked", js: string, calls: { result: Type, callbacks: (JSPrimitive[] | null)[] }[] }
+export interface Failed { tag: "failed", errors: { call: number, message: string }[] }
+
+// The adapter exports each call as its binding. Later calls refer to it.
+export interface Call { binding: string, member: string, target: Target, args: Arg[] }
+export type Target = { tag: "package", specifier: string } | { tag: "result", call: string }
+
+export type Primitive = "Int" | JSPrimitive
+export type JSPrimitive = "Number" | "String" | "Boolean"
+
+export type Arg =
+  | { tag: "value", type: Primitive }
+  | { tag: "literal", value: boolean | number | string }
+  | { tag: "record", fields: [name: string, field: Arg][] }
+  // The value of an earlier call, or its effect to run with this one.
+  | { tag: "result" | "effect", call: string }
+  // A curried PureScript function. The library's type supplies null inputs.
+  | { tag: "callback", inputs: (Primitive | null)[], output: Output, effect: boolean }
+export type Output = { tag: "value", type: Primitive } | { tag: "unit" } | { tag: "input", index: number }
+
+export type Type =
+  | { tag: JSPrimitive | "Unit" | "Opaque" }
+  | { tag: "promise", value: Type }
+  | { tag: "union", members: [Type, Type] }
+  | { tag: "record", fields: [name: string, field: Type][] }
+
+type Position = [line: number, column: number]
+export interface NpmSymbol {
+  name: string
+  type: string
+  documentation: string
+  definedAt: { name: string, start: Position, end: Position }
+}

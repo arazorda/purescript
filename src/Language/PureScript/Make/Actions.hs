@@ -4,8 +4,7 @@ module Language.PureScript.Make.Actions
   , ProgressMessage(..)
   , renderProgressMessage
   , buildMakeActions
-  , buildMakeActionsWithNpm
-  , buildMakeActionsForBuffer
+  , withNpm
   , checkForeignDecls
   , cacheDbFile
   , readCacheDb'
@@ -36,7 +35,7 @@ import Data.Text.Encoding qualified as TE
 import Data.Time.Clock (UTCTime)
 import Data.Version (showVersion)
 import Language.JavaScript.Parser qualified as JS
-import Language.PureScript.AST (Declaration(ExternDeclaration), SourcePos(..), SourceSpan)
+import Language.PureScript.AST (SourcePos(..))
 import Language.PureScript.Bundle qualified as Bundle
 import Language.PureScript.CodeGen.JS qualified as J
 import Language.PureScript.CodeGen.JS.Printer (prettyPrintJS, prettyPrintJSWithSourceMaps)
@@ -49,9 +48,8 @@ import Language.PureScript.Docs.Types qualified as Docs
 import Language.PureScript.Errors (MultipleErrors, SimpleErrorMessage(..), errorMessage, errorMessage')
 import Language.PureScript.Externs (ExternsFile, externsFileName)
 import Language.PureScript.Make.Monad (Make, copyFile, getTimestamp, getTimestampMaybe, hashFile, makeIO, readExternsFile, readJSONFile, readTextFile, writeCborFile, writeJSONFile, writeTextFile)
-import Language.PureScript.Make.Npm (CallBatch(..), CallResult, compileNpmImports, resolveNpmCalls)
-import Language.PureScript.Make.NpmCalls (Adapters(..))
-import Language.PureScript.Make.NpmSession (NpmSession)
+import Language.PureScript.Make.Npm (NpmReply)
+import Language.PureScript.Make.NpmSession (NpmSession, runNpmRequest)
 import Language.PureScript.Make.Cache (CacheDb, ContentHash, normaliseForCache)
 import Language.PureScript.Names (Ident(..), ModuleName, runModuleName)
 import Language.PureScript.Options (CodegenTarget(..), Options(..))
@@ -59,7 +57,7 @@ import Language.PureScript.Pretty.Common (SMap(..))
 import Paths_purescript qualified as Paths
 import SourceMap (generate)
 import SourceMap.Types (Mapping(..), Pos(..), SourceMapping(..))
-import System.Directory (getCurrentDirectory)
+import System.Directory (getCurrentDirectory, makeAbsolute)
 import System.FilePath ((</>), makeRelative, splitPath, normalise, splitDirectories)
 import System.FilePath.Posix qualified as Posix
 import System.IO (stderr)
@@ -119,10 +117,11 @@ data MakeActions m = MakeActions
   -- path for the file.
   , codegen :: CF.Module CF.Ann -> Docs.Module -> ExternsFile -> SupplyT m ()
   -- ^ Run the code generator for the module and write any required output files.
-  , inferNpmCalls :: ModuleName -> CallBatch -> m ([CallResult], T.Text)
-  -- ^ Check direct calls in the package context of the emitted module.
-  , ffiCodegen :: Adapters -> [Declaration] -> CF.Module CF.Ann -> m ()
-  -- ^ Check ffi and print it in the output directory.
+  , checkNpm :: ModuleName -> [Value] -> m (Either T.Text NpmReply)
+  -- ^ Check the npm imports and calls of a module.
+  , ffiCodegen :: Maybe T.Text -> CF.Module CF.Ann -> m ()
+  -- ^ Check ffi and print it in the output directory, along with the generated
+  -- npm adapters.
   , progress :: ProgressMessage -> m ()
   -- ^ Respond to a progress update.
   , readCacheDb :: m CacheDb
@@ -180,49 +179,9 @@ buildMakeActions
   -> Bool
   -- ^ Generate a prefix comment?
   -> MakeActions Make
-buildMakeActions = buildMakeActionsWithNpm Nothing
-
--- | Share a lazy npm worker across all the modules in this build.
-buildMakeActionsWithNpm
-  :: Maybe NpmSession
-  -> FilePath
-  -> M.Map ModuleName (Either RebuildPolicy FilePath)
-  -> M.Map ModuleName FilePath
-  -> Bool
-  -> MakeActions Make
-buildMakeActionsWithNpm = buildActions EmitFiles
-
--- | Check an editor buffer using the same foreign imports and npm resolution
--- as a saved module. Neither the JS adapters nor compiler output may be written.
-buildMakeActionsForBuffer
-  :: Maybe NpmSession
-  -> FilePath
-  -> M.Map ModuleName (Either RebuildPolicy FilePath)
-  -> M.Map ModuleName FilePath
-  -> MakeActions Make
-buildMakeActionsForBuffer session dir files foreigns =
-  buildActions CheckBuffer session dir files foreigns False
-
-data BuildMode = EmitFiles | CheckBuffer
-
-buildActions
-  :: BuildMode
-  -> Maybe NpmSession
-  -> FilePath
-  -> M.Map ModuleName (Either RebuildPolicy FilePath)
-  -> M.Map ModuleName FilePath
-  -> Bool
-  -> MakeActions Make
-buildActions mode session outputDir filePathMap foreigns usePrefix =
-    MakeActions getInputTimestampsAndHashes getOutputTimestamp readExterns emit inferNpmCalls ffiCodegen progress readCacheDb writeCacheDb writePackageJson outputPrimDocs
+buildMakeActions outputDir filePathMap foreigns usePrefix =
+    MakeActions getInputTimestampsAndHashes getOutputTimestamp readExterns codegen checkNpm ffiCodegen progress readCacheDb writeCacheDb writePackageJson outputPrimDocs
   where
-  emit = case mode of
-    CheckBuffer -> \_ _ _ -> pure ()
-    EmitFiles -> codegen
-
-  destination path = case mode of
-    CheckBuffer -> Nothing
-    EmitFiles -> Just path
 
   getInputTimestampsAndHashes
     :: ModuleName
@@ -318,40 +277,20 @@ buildActions mode session outputDir filePathMap foreigns usePrefix =
     when (S.member Docs codegenTargets) $ do
       lift $ writeJSONFile (outputFilename mn "docs.json") docs
 
-  requireWorker :: SourceSpan -> Make FilePath
-  requireWorker ss = asks optionsNpmWorker >>= maybe
-    (throwError $ errorMessage' ss $ NpmImportError "Enable npm imports with --npm-worker PATH.")
-    pure
+  checkNpm :: ModuleName -> [Value] -> Make (Either T.Text NpmReply)
+  checkNpm _ _ = pure $ Left "Enable npm imports with --npm-worker PATH."
 
-  inferNpmCalls :: ModuleName -> CallBatch -> Make ([CallResult], T.Text)
-  inferNpmCalls mn batch = case batchCalls batch of
-    [] -> pure ([], T.empty)
-    (ss, _, _, _) : _ -> do
-      worker <- requireWorker ss
-      resolveNpmCalls session worker (outputFilename mn "") mn batch
-
-  ffiCodegen :: Adapters -> [Declaration] -> CF.Module CF.Ann -> Make ()
-  ffiCodegen (Adapters directNames directJS) decls m = do
-    targets <- asks optionsCodegenTargets
-    let imports = [(ss, name) | ExternDeclaration (ss, _) name _ (Just _) <- decls]
-        mn = CF.moduleName m
-        allNpm = directNames <> S.fromList (map snd imports)
-    if S.null allNpm
-      then ffiCodegen' foreigns targets (destination outputFilename) m
-      else do
-        generated <- case imports of
-          (ss, _) : _ | S.null directNames -> do
-            worker <- requireWorker ss
-            compileNpmImports session worker (outputFilename mn "") decls
-          _ -> pure directJS
-        let handwritten = filter (`S.notMember` allNpm) (CF.moduleForeign m)
-            original = m { CF.moduleForeign = handwritten }
-        -- Each source retains a private ESM scope for its imports.
-        ffiCodegen' foreigns targets (destination (\n _ -> outputFilename n "foreign.original.js")) original
-        for_ (destination outputFilename) $ \makePath ->
-          when (S.member JS targets) $ do
-            let reexport = if null handwritten then "" else "export * from \"./foreign.original.js\";\n"
-            writeTextFile (makePath mn "foreign.js") (TE.encodeUtf8 (reexport <> generated))
+  ffiCodegen :: Maybe T.Text -> CF.Module CF.Ann -> Make ()
+  ffiCodegen npm m = do
+    codegenTargets <- asks optionsCodegenTargets
+    case npm of
+      Nothing -> ffiCodegen' foreigns codegenTargets (Just outputFilename) m
+      Just adapters -> do
+        -- The companion module keeps a scope of its own.
+        ffiCodegen' foreigns codegenTargets (Just $ \mn _ -> outputFilename mn "foreign.original.js") m
+        let original = if requiresForeign m then "export * from \"./foreign.original.js\";\n" else ""
+        when (S.member JS codegenTargets) $
+          writeTextFile (outputFilename (CF.moduleName m) "foreign.js") (TE.encodeUtf8 $ original <> adapters)
 
   genSourceMap :: String -> String -> Int -> [SMap] -> Make ()
   genSourceMap dir mapFile extraLines mappings = do
@@ -394,6 +333,14 @@ buildActions mode session outputDir filePathMap foreigns usePrefix =
 
   writePackageJson :: Make ()
   writePackageJson = writePackageJson' outputDir
+
+-- | Check npm imports with a worker shared by all modules.
+withNpm :: FilePath -> NpmSession -> MakeActions Make -> MakeActions Make
+withNpm outputDir session actions = actions
+  { checkNpm = \mn calls -> makeIO "check npm imports" $ do
+      directory <- makeAbsolute $ outputDir </> T.unpack (runModuleName mn)
+      runNpmRequest session $ object ["tag" .= String "check", "directory" .= directory, "calls" .= calls]
+  }
 
 data ForeignModuleType = ESModule | CJSModule deriving (Show)
 

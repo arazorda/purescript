@@ -16,14 +16,13 @@ import Language.PureScript qualified as P
 import Language.PureScript.CST qualified as CST
 import Language.PureScript.Errors.JSON (JSONResult(..), toJSONErrors)
 import Language.PureScript.Glob (toInputGlobs, PSCGlobs(..), warnFileTypeNotFound)
-import Language.PureScript.Make (buildMakeActionsWithNpm, inferForeignModules, runMake)
-import Language.PureScript.Make.NpmSession (withNpmSessionCache)
+import Language.PureScript.Make (buildMakeActions, inferForeignModules, runMake, withNpm)
+import Language.PureScript.Make.NpmSession (newNpmSession)
 import Options.Applicative qualified as Opts
 import SharedCLI qualified
 import System.Console.ANSI qualified as ANSI
 import System.Exit (exitSuccess, exitFailure)
 import System.Directory (getCurrentDirectory)
-import System.FilePath ((</>))
 import System.IO (hPutStr, stderr, stdout)
 import System.IO.UTF8 (readUTF8FilesT)
 
@@ -35,7 +34,7 @@ data PSCMakeOptions = PSCMakeOptions
   , pscmOpts         :: P.Options
   , pscmUsePrefix    :: Bool
   , pscmJSONErrors   :: Bool
-  , pscmNpmCache     :: Bool
+  , pscmNpmWorker    :: Maybe FilePath
   }
 
 -- | Arguments: verbose, use JSON, warnings, errors
@@ -71,14 +70,13 @@ compile PSCMakeOptions{..} = do
                              ]
     exitFailure
   moduleFiles <- readUTF8FilesT input
-  -- Successful npm checks are kept with the output they describe. The IDE
-  -- server and library users run without a cache.
-  let npmCache = if pscmNpmCache then Just (pscmOutputDir </> ".npm-cache") else Nothing
-  (makeErrors, makeWarnings) <- withNpmSessionCache npmCache $ \session -> runMake pscmOpts $ do
+  npmSession <- traverse (\worker -> newNpmSession [worker, "--cache"]) pscmNpmWorker
+  (makeErrors, makeWarnings) <- runMake pscmOpts $ do
     ms <- CST.parseModulesFromFiles id moduleFiles
     let filePathMap = M.fromList $ map (\(fp, pm) -> (P.getModuleName $ CST.resPartial pm, Right fp)) ms
     foreigns <- inferForeignModules filePathMap
-    let makeActions = buildMakeActionsWithNpm (Just session) pscmOutputDir filePathMap foreigns pscmUsePrefix
+    let makeActions = maybe id (withNpm pscmOutputDir) npmSession $
+          buildMakeActions pscmOutputDir filePathMap foreigns pscmUsePrefix
     P.make makeActions (map snd ms)
   printWarningsAndErrors (P.optionsVerboseErrors pscmOpts) pscmJSONErrors moduleFiles makeWarnings makeErrors
   exitSuccess
@@ -108,11 +106,6 @@ noPrefix = Opts.switch $
      Opts.short 'p'
   <> Opts.long "no-prefix"
   <> Opts.help "Do not include comment header"
-
-noNpmCache :: Opts.Parser Bool
-noNpmCache = Opts.switch $
-     Opts.long "no-npm-cache"
-  <> Opts.help "Recheck every npm import without reusing successful checks from earlier builds (stored in OUTPUT/.npm-cache)"
 
 jsonErrors :: Opts.Parser Bool
 jsonErrors = Opts.switch $
@@ -148,7 +141,6 @@ options =
     <$> verboseErrors
     <*> (not <$> comments)
     <*> (handleTargets <$> codegenTargets)
-    <*> SharedCLI.npmWorker
   where
     -- Ensure that the JS target is included if sourcemaps are
     handleTargets :: [P.CodegenTarget] -> S.Set P.CodegenTarget
@@ -162,7 +154,7 @@ pscMakeOptions = PSCMakeOptions <$> many SharedCLI.inputFile
                                 <*> options
                                 <*> (not <$> noPrefix)
                                 <*> jsonErrors
-                                <*> (not <$> noNpmCache)
+                                <*> SharedCLI.npmWorker
 
 command :: Opts.Parser (IO ())
 command = compile <$> (Opts.helper <*> pscMakeOptions)

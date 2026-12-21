@@ -1,74 +1,48 @@
-// Trusted build output. The digest detects stale inputs and accidental damage
-// before we interpret a snapshot or reuse generated JavaScript.
-import { createHash, hash, randomUUID } from "node:crypto"
-import { lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
-import { basename, dirname, join } from "node:path"
-import ts from "typescript"
-import { checkBatch, options, type BatchRequest, type CallBatchResult } from "./checker.ts"
-import type { NpmProject, ProjectSnapshot } from "./project.ts"
+// Reuse a successful check while everything it read is unchanged. This file
+// runs on every build, so it must not load TypeScript.
+import { hash } from "node:crypto"
+import { mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs"
+import { join } from "node:path"
+import { fileURLToPath, pathToFileURL } from "node:url"
+import type { Checked, Request } from "./protocol.ts"
 
-type Success = Extract<CallBatchResult, { js: string }>
-type Entry = { digest: string, snapshot: ProjectSnapshot, response: Success }
-const maxBytes = 8 * 1024 * 1024
+const attempt = <T, F>(read: () => T, missing: F): T | F => {
+  try { return read() } catch { return missing }
+}
 
-export class BatchCache {
-  readonly #root: string
-  readonly #toolchain?: string
+export const disk = {
+  fileExists: (path: string) => attempt(() => statSync(path, { throwIfNoEntry: false })?.isFile() ?? false, false),
+  directoryExists: (path: string) => attempt(() => statSync(path, { throwIfNoEntry: false })?.isDirectory() ?? false, false),
+  readFile: (path: string) => attempt(() => readFileSync(path, "utf8"), undefined),
+  realpath: (path: string) => attempt(() => realpathSync.native(path), path),
+}
 
-  constructor(root: string) {
-    this.#root = root
-    try {
-      const compiler = import.meta.resolve("typescript")
-      const id = createHash("sha256").update(JSON.stringify([process.version, process.platform, process.arch,
-        process.execArgv, process.env.NODE_OPTIONS, ts.version, ts.sys.useCaseSensitiveFileNames,
-        compiler, options, import.meta.url, process.argv[1]]))
-      for (const file of ["checker.ts", "worker.ts", "project.ts", "cache.ts", compiler]) {
-        id.update(readFileSync(new URL(file, import.meta.url)))
-      }
-      if (process.argv[1]) id.update(readFileSync(process.argv[1]))
-      this.#toolchain = id.digest("hex")
-    } catch {
-      // No reuse when we can't identify the checker.
-    }
-  }
+// Everything TypeScript asked, including for files that do not exist.
+export type Read = [kind: keyof typeof disk, path: string, answer: string | boolean | undefined]
+export interface Inputs { reads: Read[], packages: { specifier: string, url: string }[] }
+interface Entry extends Inputs { key: string, response: Checked }
 
-  check(directory: string, request: BatchRequest, project: NpmProject) {
-    const root = this.#root
-    const path = join(root, basename(directory) + ".json")
-    const enabled = this.#toolchain && dirname(directory) === dirname(root)
-    const checksum = (snapshot: ProjectSnapshot, response: Success) =>
-      hash("sha256", JSON.stringify([this.#toolchain, directory, request, snapshot, response]))
+const digest = (answer: Read[2]) => typeof answer === "string" ? hash("sha256", answer) : answer ?? null
 
-    if (enabled) {
-      try {
-        const stat = lstatSync(path)
-        if (stat.isFile() && stat.size <= maxBytes && lstatSync(root).isDirectory()) {
-          const { digest, snapshot, response } = JSON.parse(readFileSync(path, "utf8")) as Entry
-          if (digest === checksum(snapshot, response) && project.isCurrent(snapshot)) {
-            return { ...response, cache: "hit" as const }
-          }
-        }
-      } catch {
-        // Missing or damaged entries get checked again.
-      }
-    }
+const toolchain = JSON.stringify([process.version, process.execArgv, process.env.NODE_OPTIONS,
+  ...["cache.ts", "checker.ts", "project.ts", "node_modules/typescript/package.json"]
+    .map(file => readFileSync(join(import.meta.dirname, file), "utf8"))])
+const keyOf = (request: Request) => hash("sha256", toolchain + JSON.stringify(request))
+const fileOf = (request: Request) => join(request.directory, "npm.json")
 
-    let snapshot: ProjectSnapshot | undefined
-    const response = checkBatch(directory, request, project, program => { snapshot = project.capture(program) })
-    if (enabled && snapshot && "js" in response) {
-      const temporary = path + "." + randomUUID()
-      try {
-        const data = JSON.stringify({ digest: checksum(snapshot, response), snapshot, response })
-        mkdirSync(root, { recursive: true, mode: 0o700 })
-        if (Buffer.byteLength(data) <= maxBytes && lstatSync(root).isDirectory()) {
-          writeFileSync(temporary, data, { flag: "wx", mode: 0o600 })
-          renameSync(temporary, path)
-        }
-      } catch {
-        // Cache storage is optional, including cleanup on read-only volumes.
-        try { rmSync(temporary, { force: true }) } catch {}
-      }
-    }
-    return { ...response, cache: "miss" as const }
-  }
+export function load(request: Request): Checked | undefined {
+  // The check looks for packages here, so creating it later would be a change.
+  mkdirSync(request.directory, { recursive: true })
+  const entry = attempt(() => JSON.parse(readFileSync(fileOf(request), "utf8")) as Entry, undefined)
+  if (entry?.key !== keyOf(request)) return undefined
+  const parent = pathToFileURL(fileOf(request)).href
+  const fresh = entry.reads.every(([kind, path, answer]) => digest(disk[kind](path)) === answer) &&
+    entry.packages.every(({ specifier, url }) =>
+      attempt(() => import.meta.resolve(specifier, parent), undefined) === url && disk.fileExists(fileURLToPath(url)))
+  return fresh ? entry.response : undefined
+}
+
+export function save(request: Request, response: Checked, { reads, packages }: Inputs): void {
+  const entry = { key: keyOf(request), reads: reads.map(([kind, path, answer]) => [kind, path, digest(answer)]), packages, response }
+  writeFileSync(fileOf(request), JSON.stringify(entry))
 }

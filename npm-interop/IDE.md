@@ -25,19 +25,19 @@ The first lookup lists callable exports starting with `pars`. The exact lookup r
 Ordinary `complete` and `type` commands retain their existing behavior. Editors opt in to npm lookup by including `params.npm`. The server does not infer a package from a cursor position.
 
 - Supply `currentModule`. The compiler and server resolve imports next to the emitted module, for example `output/Direct`, even before the directory exists.
-- Choose exactly one of `npm.alias` and `npm.specifier`. An alias uses the AST from the last load or successful rebuild. For a new import in an incomplete buffer, send the package name or subpath directly.
-- For `complete`, `npm.prefix` is case-sensitive and defaults to the empty string. `npm.limit` defaults to 100 and accepts 1 through 500. The editor's `options.maxResults` can reduce that limit. npm queries use prefix order by name. PureScript matchers and declaration filters apply to ordinary queries.
+- Choose `npm.alias` or `npm.specifier`. An alias uses the AST from the last load or successful rebuild. For a new import in an incomplete buffer, send the package name or subpath directly.
+- For `complete`, `npm.prefix` is case-sensitive and defaults to the empty string. `options.maxResults` limits the list, which is sorted by name. PureScript matchers and declaration filters apply to ordinary queries.
 - For `type`, supply `params.search` as the exact exported name. Unknown names yield an empty list. Missing packages, unknown aliases and invalid requests yield errors.
 
 ```json
-{"command":"complete","params":{"currentModule":"Main","npm":{"specifier":"nanoid","prefix":"nano","limit":5}}}
+{"command":"complete","params":{"currentModule":"Main","npm":{"specifier":"nanoid","prefix":"nano"},"options":{"maxResults":5}}}
 ```
 
 The response uses the existing completion format. `module` is the package specifier and `declarationType` is `value`. Both `type` and `expandedType` contain TypeScript signatures. A callable export can still require inputs or return values outside the compiler's supported subset. Use a rebuild to verify the specific call and infer its PureScript result.
 
 ## Diagnostics while typing
 
-Send source text with a `data:` prefix and the source path as `actualFile`. The server checks both declared npm imports and direct calls. It keeps the last emitted JavaScript, externs and build cache intact. A normal rebuild from a saved file emits code. The IDE uses its in-memory project and leaves `.npm-cache` alone. After a saved npm rebuild the next CLI build still validates the packages, even if the PureScript source has stayed the same.
+Send source text with a `data:` prefix and the source path as `actualFile`. The server checks both declared npm imports and direct calls. It keeps the last emitted JavaScript, externs and build cache intact. A normal rebuild from a saved file emits code. The IDE uses its in-memory project and leaves `npm.json` files alone. After a saved npm rebuild the next CLI build still validates the packages, even if the PureScript source has stayed the same.
 
 ```json
 {"command":"rebuild","params":{"actualFile":"native/Direct.purs","file":"data:module Direct where\nimport Effect (Effect)\nimport npm \"marked\" as Marked\nbad :: Effect String\nbad = Marked.parse(42, { async: false })\n"}}

@@ -137,27 +137,17 @@ instance FromJSON Command where
             Load <$> (map P.moduleNameFromString <$> params .:? "modules" .!= [])
       "type" -> do
         params <- o .: "params"
-        npm <- params .:? "npm"
-        case npm of
-          Just value -> do
-            search <- params .: "search"
-            Npm <$> parseNpmQuery (Just search) params value
-          Nothing ->
-            Type
-              <$> params .: "search"
-              <*> params .:? "filters" .!= []
-              <*> (fmap P.moduleNameFromString <$> params .:? "currentModule")
+        orNpm params $ Type
+          <$> params .: "search"
+          <*> params .:? "filters" .!= []
+          <*> (fmap P.moduleNameFromString <$> params .:? "currentModule")
       "complete" -> do
         params <- o .: "params"
-        npm <- params .:? "npm"
-        case npm of
-          Just value -> Npm <$> parseNpmQuery Nothing params value
-          Nothing ->
-            Complete
-              <$> params .:? "filters" .!= []
-              <*> params .:? "matcher" .!= mempty
-              <*> (fmap P.moduleNameFromString <$> params .:? "currentModule")
-              <*> params .:? "options" .!= defaultCompletionOptions
+        orNpm params $ Complete
+          <$> params .:? "filters" .!= []
+          <*> params .:? "matcher" .!= mempty
+          <*> (fmap P.moduleNameFromString <$> params .:? "currentModule")
+          <*> params .:? "options" .!= defaultCompletionOptions
       "caseSplit" -> do
         params <- o .: "params"
         CaseSplit
@@ -192,6 +182,8 @@ instance FromJSON Command where
           <*> (parseCodegenTargets =<< params .:? "codegen" .!= [ "js" ])
       c -> fail ("Unknown command: " <> show c)
     where
+      orNpm params ordinary = params .:? "npm" >>= maybe ordinary (fmap Npm . parseNpmQuery params)
+
       parseCodegenTargets ts =
         case traverse (\t -> Map.lookup t P.codegenTargets) ts of
           Nothing ->

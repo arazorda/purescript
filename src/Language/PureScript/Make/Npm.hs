@@ -1,526 +1,384 @@
--- | Check imports and direct calls together. The wire format is documented
--- in npm-interop/worker.ts. Only the checked signatures enter externs.
+-- | Checked npm imports. A direct call becomes a private foreign import whose
+-- arguments PureScript infers first. TypeScript infers the result from them,
+-- and PureScript then checks the module against the concrete signatures.
+-- See npm-interop/protocol.ts for the wire format.
 module Language.PureScript.Make.Npm
-  ( CallTarget(..)
-  , CallQuery
-  , Reference(..)
-  , CallBatch(..)
-  , CallResult(..)
-  , compileNpmImports
-  , resolveNpmCalls
-  , isOpaqueType
-  , effectType
-  , supportTypes
+  ( Call
+  , NpmReply
+  , lowerCalls
+  , resolveNpm
+  , restoreNames
+  , hasNpmImports
   ) where
 
 import Prelude
 
-import Control.Applicative ((<|>))
-import Control.Monad (unless)
+import Control.Monad (foldM, unless, zipWithM_)
 import Control.Monad.Error.Class (MonadError(..))
-import Control.Monad.IO.Class (MonadIO(..))
-import Data.Aeson ((.=), (.:), (.:?), (.!=))
+import Control.Monad.State.Strict (StateT, runStateT, state)
+import Data.Aeson ((.=), (.:))
 import Data.Aeson qualified as A
-import Data.Aeson.Key qualified as Key
-import Data.Aeson.KeyMap qualified as KM
 import Data.Aeson.Types qualified as Aeson
-import Data.ByteString.Lazy qualified as BL
-import Data.Either (partitionEithers)
-import Data.List (find, findIndex)
+import Data.Bifunctor (first)
+import Data.List (elemIndex)
 import Data.Map qualified as M
-import Data.List.NonEmpty (NonEmpty(..))
-import Data.Maybe (mapMaybe)
+import Data.Set qualified as S
 import Data.Text (Text)
 import Data.Text qualified as T
-import Data.Vector qualified as V
-import Language.PureScript.AST.Declarations (Declaration(..), Expr(Literal, Parens, PositionedValue, TypedValue))
-import Language.PureScript.AST.Literals (Literal(..))
-import Language.PureScript.AST.SourcePos (SourceAnn, SourceSpan, pattern NullSourceAnn, pattern NullSourceSpan)
-import Language.PureScript.Constants.Prim qualified as C
-import Language.PureScript.Errors (ErrorMessage(..), ErrorMessageHint(..), MultipleErrors(..), SimpleErrorMessage(..), positionedError)
+import Language.PureScript.AST
+import Language.PureScript.Environment (function, kindType, tyBoolean, tyFunction, tyInt, tyNumber, tyRecord, tyString)
+import Language.PureScript.Errors (ErrorMessage(..), MultipleErrors, SimpleErrorMessage(..), errorMessage', onErrorMessages, parU)
 import Language.PureScript.Label (Label(..))
-import Language.PureScript.Make.Monad (Make)
-import Language.PureScript.Make.NpmSession (NpmSession, runNpmRequest, withNpmSession)
-import Language.PureScript.Environment (function)
-import Language.PureScript.Names (Ident, ModuleName(..), ProperName(..), ProperNameType(..), Qualified(..), QualifiedBy(..), disqualify, runIdent)
-import Language.PureScript.PSString (decodeString, mkString)
+import Language.PureScript.Linter.Imports (UsedImports)
+import Language.PureScript.Names (Ident(..), ModuleName(..), Name(..), ProperName(..), Qualified(..), QualifiedBy(..), pattern ByNullSourcePos, runIdent, runModuleName)
+import Language.PureScript.PSString (PSString, decodeString, mkString)
 import Language.PureScript.Pretty.Types (prettyPrintType)
-import Language.PureScript.Types (RowListItem(..), SourceType, Type(..), everythingOnTypes, getAnnForType, isREmpty, rowToList)
-import System.Directory (makeAbsolute)
+import Language.PureScript.Types (RowListItem(..), SourceType, Type(..), everywhereOnTypes, isREmpty, quantify, rowFromList, rowToList, rowToSortedList, srcREmpty, srcRowListItem, srcTypeApp, srcTypeConstructor, srcTypeVar)
 
--- | What a direct call invokes: a named export of a package, or a method of
--- its receiver, which must be the value of an earlier call.
-data CallTarget a = Export Text | Receiver a
-
--- | The site, target, member name and ordinary arguments of a direct call.
-type CallQuery = (SourceSpan, CallTarget Expr, Ident, [Expr])
-
--- | An argument that stands for an earlier call of the batch, by index: its
--- value, or its effect, run once when the referring call runs.
-data Reference = ValueOf Int | EffectOf Int
-
--- | The checked declarations and the direct calls of one module. The
--- classifier recognizes the arguments that refer to earlier calls.
-data CallBatch = CallBatch
-  { batchDeclarations :: [Declaration]
-  , batchReference :: Expr -> Maybe Reference
-  , batchCalls :: [CallQuery]
+data Call = Call
+  { site :: SourceSpan
+  , target :: Target
+  , member :: Ident
+  , binding :: Ident
+  , arity :: Int
   }
 
--- | The complete type of a call's binding, and the private type to declare
--- when the call returns an opaque value.
-data CallResult = CallResult
-  { callType :: SourceType
-  , callOpaque :: Maybe (ProperName 'TypeName)
-  }
+data Target = Package Text | Method Grouping
 
--- | A primitive type supported at the npm boundary.
-data NpmPrimitive = NpmInt | NpmNumber | NpmString | NpmBoolean
-  deriving (Eq)
+-- | Whether a method was the last argument of an application, as in @f r.m(x)@.
+data Grouping = Standalone | AfterFunction
 
--- | An npm import with a normalized signature:
--- @arg1 -> ... -> argN -> Effect result@.
-data NpmImport = NpmImport
-  { npmSpan :: SourceSpan
-  , npmIdent :: Ident
-  , npmSpecifier :: Text
-  , npmArgs :: [NpmPrimitive]
-  , npmResult :: NpmPrimitive
-  }
+data NpmReply
+  = Checked Text [CheckedCall]
+  | Failed [(Int, Text)]
 
-data Invocation = Invocation
-  { callSpan :: SourceSpan
-  , callTarget :: CallTarget Int
-  , callName :: Ident
-  , callArgs :: [NpmArg]
-  }
+-- | The result, unless it is opaque, and the inputs of every callback.
+data CheckedCall = CheckedCall (Maybe SourceType) [Maybe [SourceType]]
 
-data NpmArg = ArgData NpmData | ArgCallback Callback
+instance A.FromJSON NpmReply where
+  parseJSON = A.withObject "reply" $ \o -> o .: "tag" >>= \case
+    "checked" -> Checked <$> o .: "js" <*> o .: "calls"
+    "failed" -> Failed <$> (o .: "errors" >>= traverse (\e -> (,) <$> e .: "call" <*> e .: "message"))
+    tag -> fail $ "unknown reply " <> tag
 
--- | Data passed to npm. Literals and inline records keep their values so
--- that TypeScript can select overloads and check excess properties.
-data NpmData
-  = DataPrimitive NpmPrimitive
-  | DataLiteral NpmPrimitive A.Value
-  | DataRecord [(Text, NpmData)]
-  | DataReference Reference
+instance A.FromJSON CheckedCall where
+  parseJSON = A.withObject "call" $ \o ->
+    CheckedCall <$> (o .: "result" >>= result) <*> (o .: "callbacks" >>= traverse (traverse (traverse named)))
+    where
+    result o = o .: "tag" >>= \case
+      "Opaque" -> pure Nothing
+      tag -> Just <$> resultType tag o
 
--- An unannotated parameter gets its type from the TypeScript call. A
--- projected result (e.g. \x -> x) retains its relationship to that input.
-data Callback = Callback [Maybe NpmPrimitive] CallbackReturn Bool
-
-data CallbackReturn = Returns NpmPrimitive | ReturnsUnit | Parameter Int
-
--- | Explicit imports alone can be checked after PureScript type checking.
-compileNpmImports :: Maybe NpmSession -> FilePath -> FilePath -> [Declaration] -> Make Text
-compileNpmImports session worker outputDir decls =
-  -- Without calls there are no opaque results, so the module name is unused.
-  snd <$> resolveNpmCalls session worker outputDir (ModuleName "") (CallBatch decls (const Nothing) [])
-
--- | Send one batch per module, including any declared signatures. Results
--- are the binding types in call order and the complete ESM adapter. An
--- opaque result of call @i@ becomes the type @$NpmRef<i>@ of the given module.
-resolveNpmCalls :: Maybe NpmSession -> FilePath -> FilePath -> ModuleName -> CallBatch -> Make ([CallResult], Text)
-resolveNpmCalls session worker outputDir moduleName batch = do
-  imports <- either throwError pure (collectNpmImports batch.batchDeclarations)
-  calls <- either (throwError . MultipleErrors) pure (collectNpmCalls batch.batchReference batch.batchCalls)
-  case map npmSpan imports <> map callSpan calls of
-    [] -> pure ([], "")
-    first : rest -> do
-      directory <- liftIO $ makeAbsolute outputDir
-      let importSites = V.fromList [ importError i.npmSpan i.npmIdent | i <- imports ]
-          callSites = V.fromList [ callError c.callSpan c.callTarget c.callName | c <- calls ]
-          contractError = A.withObject "error" $ \o -> do
-            index <- o .: "index"
-            sites <- o .:? "kind" >>= \case
-              Just ("import" :: Text) -> pure importSites
-              Just "call" -> pure callSites
-              Nothing | null calls -> pure importSites
-                      | null imports -> pure callSites
-              _ -> fail "Unknown npm error kind"
-            report <- maybe (fail "Unknown npm error index") pure (sites V.!? index)
-            report <$> o .: "message"
-          response o = o .:? "errors" >>= \case
-            Just [] -> fail "Empty list of npm errors"
-            Just errs -> Left . MultipleErrors <$> traverse contractError errs
-            Nothing -> Right <$> ((,) <$> parseResults moduleName calls o <*> o .: "js")
-          send active = runNpmRequest active worker (encodeNpmRequest directory imports calls) response
-      outcome <- liftIO $ maybe (withNpmSession send) send session
-      case outcome of
-        Left msg -> throwError $ MultipleErrors [ErrorMessage [PositionedError (first :| rest)] (NpmImportError msg)]
-        Right result -> either throwError pure result
-
--- | Find the npm imports among checked declarations and normalize their
--- signatures, or explain every unsupported one at its source span.
-collectNpmImports :: [Declaration] -> Either MultipleErrors [NpmImport]
-collectNpmImports decls =
-  case partitionEithers (mapMaybe npmDeclaration decls) of
-    ([], imports) -> Right imports
-    (errs, _) -> Left (MultipleErrors errs)
+resultType :: Text -> A.Object -> Aeson.Parser SourceType
+resultType tag o = case tag of
+  "Unit" -> pure unitType
+  "promise" -> srcTypeApp promiseType <$> (o .: "value" >>= nested)
+  "union" -> do
+    (a, b) <- o .: "members"
+    srcTypeApp . srcTypeApp unionType <$> nested a <*> nested b
+  "record" -> recordType <$> (o .: "fields" >>= traverse (traverse nested))
+  _ -> named tag
   where
-  npmDeclaration = \case
-    ExternDeclaration (ss, _) ident ty (Just specifier) -> Just $
-      case npmImportSignature ss ty of
-        Left (errSpan, msg) -> Left (importError errSpan ident msg)
-        Right (args, result) -> Right (NpmImport ss ident specifier args result)
-    _ -> Nothing
+  nested inner = inner .: "tag" >>= (`resultType` inner)
+  recordType fields = srcTypeApp tyRecord $
+    rowFromList ([srcRowListItem (Label (mkString name)) ty | (name, ty) <- fields], srcREmpty)
 
-importError :: SourceSpan -> Ident -> Text -> ErrorMessage
-importError ss ident msg =
-  ErrorMessage [ErrorInForeignImport ident, positionedError ss] (NpmImportError msg)
+named :: Text -> Aeson.Parser SourceType
+named name = maybe (fail $ "unknown type " <> T.unpack name) pure $ lookup name [(n, ty) | (ty, n) <- primitives]
 
-callError :: SourceSpan -> CallTarget a -> Ident -> Text -> ErrorMessage
-callError ss target name msg =
-  ErrorMessage [positionedError ss] . NpmImportError $ described <> ":\n" <> msg
+primitives :: [(SourceType, Text)]
+primitives = [(tyInt, "Int"), (tyNumber, "Number"), (tyString, "String"), (tyBoolean, "Boolean")]
+
+unitType, effectType, promiseType, unionType :: SourceType
+unitType = typeFrom "Data.Unit" "Unit"
+effectType = typeFrom "Effect" "Effect"
+promiseType = typeFrom "JS.Npm" "Promise"
+unionType = typeFrom "JS.Npm" "JSUnion"
+
+typeFrom :: Text -> Text -> SourceType
+typeFrom mn = srcTypeConstructor . Qualified (ByModuleName (ModuleName mn)) . ProperName
+
+npmError :: SourceSpan -> Text -> MultipleErrors
+npmError ss = errorMessage' ss . NpmImportError
+
+hasNpmImports :: Module -> Bool
+hasNpmImports (Module _ _ _ decls _) = any npm decls
   where
-  described = case target of
-    Receiver _ -> "In the call to the method " <> runIdent name
-    Export specifier -> "In the call to " <> runIdent name <> " from \"" <> specifier <> "\""
+  npm (ExternDeclaration _ _ _ source) = source /= CompanionModule
+  npm NpmImportDeclaration{} = True
+  npm _ = False
 
--- | Normalize @arg1 -> ... -> argN -> Effect result@, where every argument is
--- @Int@, @Number@, @String@ or @Boolean@ and the result is @Number@, @String@
--- or @Boolean@. Types are compared by their fully qualified names, so local
--- types that shadow these names are rejected. Type synonyms are not expanded.
---
--- On failure, returns the span of the offending type (or the given
--- declaration span when the type has none) and an explanation.
-npmImportSignature :: SourceSpan -> SourceType -> Either (SourceSpan, Text) ([NpmPrimitive], NpmPrimitive)
-npmImportSignature declSpan = go []
+-- | Replace every direct call by an application of its private binding. '$'
+-- cannot occur in a source identifier.
+lowerCalls :: MonadError MultipleErrors m => Module -> m (Module, [Call])
+lowerCalls (Module ss comments mn ds exps) = do
+  let packages = M.fromList [(alias, package) | NpmImportDeclaration _ package alias <- ds]
+      (lower, _, _) = everywhereOnValuesM pure (lowerExpr packages) pure
+  (decls, calls) <- runStateT (traverse lower [d | d <- ds, not (isImport d)]) []
+  pure (Module ss comments mn (map placeholder calls <> decls) exps, reverse calls)
   where
-  go args ty = case stripType ty of
-    TypeApp _ (TypeApp _ fn a) b | isConstructor C.Function fn -> do
-      arg <- argument a
-      go (arg : args) b
-    TypeApp _ eff r | isConstructor effectType eff -> do
-      res <- result r
-      pure (reverse args, res)
-    other -> Left (at other, unsupported "type" other <> " npm imports must be curried functions of primitive arguments that return Effect, such as Int -> Effect String. Type synonyms are not expanded.")
+  isImport NpmImportDeclaration{} = True
+  isImport _ = False
 
-  argument ty = case primitiveType ty of
-    Just p -> Right p
-    Nothing -> Left (at ty, unsupported "argument" ty <> " Arguments must be Int, Number, String or Boolean.")
+  placeholder c = ExternDeclaration (c.site, []) c.binding (signature (replicate c.arity Nothing) (srcTypeVar "result")) NpmAdapter
 
-  result ty = case primitiveType ty of
-    Just NpmInt -> Left (at ty, "An npm import cannot return Int, because a JavaScript number is not necessarily an integer. Use Number instead.")
-    Just p -> Right p
-    Nothing -> Left (at ty, unsupported "result" ty <> " Results must be Number, String or Boolean.")
-
-  at ty = preferSpan (fst (getAnnForType ty)) declSpan
-
--- | Collect the arguments of every call, or explain every unsupported one.
--- A method's receiver must be the value of an earlier call.
-collectNpmCalls :: (Expr -> Maybe Reference) -> [CallQuery] -> Either [ErrorMessage] [Invocation]
-collectNpmCalls reference calls =
-  case partitionEithers (map collect calls) of
-    ([], collected) -> Right collected
-    (errs, _) -> Left (concat errs)
+lowerExpr :: MonadError MultipleErrors m => M.Map ModuleName Text -> Expr -> StateT [Call] m Expr
+lowerExpr packages expr = case expr of
+  NpmCall pos (NpmAlias alias) name args -> case M.lookup alias packages of
+    Just package -> direct pos (Package package) name args
+    Nothing -> throwError . npmError pos $ "No npm import with alias " <> runModuleName alias <> "."
+  NpmCall pos (NpmReceiver receiver) name args -> direct pos (Method Standalone) name (Var pos (Qualified ByNullSourcePos receiver) : args)
+  -- A single argument parses as ordinary left-associative application, so
+  -- f M.g(x) needs regrouping.
+  App fn (PositionedValue end _ (Parens arg))
+    | (apply, _, Var pos (Qualified (ByModuleName alias) name)) <- callee fn, Just package <- M.lookup alias packages ->
+        apply <$> direct (widenSourceSpan pos end) (Package package) name [arg]
+    | not (M.null packages), (apply, grouping, Accessor label receiver) <- callee fn
+    , Var pos (Qualified ByNullSourcePos _) <- snd (strip receiver), Just name <- decodeString label ->
+        apply <$> direct (widenSourceSpan pos end) (Method grouping) (Ident name) [receiver, arg]
+  _ -> pure expr
   where
-  collect (ss, target, name, args) =
-    let callee = case target of
-          Export specifier -> Right (Export specifier)
-          Receiver receiver -> case npmArgument reference ss receiver of
-            Right (ArgData (DataReference (ValueOf i))) -> Right (Receiver i)
-            Right _ -> Left (ss, "The receiver of a method call must be a value returned by an earlier npm call.")
-            Left err -> Left err
-        (argErrors, collected) = partitionEithers (map (npmArgument reference ss) args)
-    in case (callee, argErrors) of
-      (Right resolved, []) -> Right (Invocation ss resolved name collected)
-      _ -> Left [ callError s target name msg | (s, msg) <- either pure (const []) callee <> argErrors ]
+  callee e = case snd (strip e) of
+    App outer f -> (App outer, AfterFunction, snd (strip f))
+    f -> (id, Standalone, f)
 
--- | Describe a type-checked argument. Inline primitive literals and record
--- literals are preserved, recursively. Other expressions are described by
--- their inferred type, recovering the types of record literal fields from the
--- inferred record type where the field expression itself is not annotated.
-npmArgument :: (Expr -> Maybe Reference) -> SourceSpan -> Expr -> Either (SourceSpan, Text) NpmArg
-npmArgument reference = go Nothing
+  direct pos dest name args = state $ \calls ->
+    let ident = Ident $ "$npmCall" <> T.pack (show (length calls))
+    in (foldl App (Var pos (Qualified ByNullSourcePos ident)) args, Call pos dest name ident (length args) : calls)
+
+-- | A curried signature. Arguments stay polymorphic because the first pass
+-- already determined them, except for the inputs of callbacks.
+signature :: [Maybe [SourceType]] -> SourceType -> SourceType
+signature callbacks ret = quantify . foldr function ret $ zipWith argument' [0 :: Int ..] callbacks
   where
-  go :: Maybe SourceType -> SourceSpan -> Expr -> Either (SourceSpan, Text) NpmArg
-  go known ss expr = case reference expr of
-    Just r -> Right (ArgData (DataReference r))
-    Nothing -> case expr of
-      PositionedValue ss' _ e -> go known (preferSpan ss' ss) e
-      TypedValue _ e ty -> go (preferType known ty) ss e
-      Parens e -> go known ss e
-      Literal _ (BooleanLiteral b) -> literal NpmBoolean (A.Bool b)
-      Literal _ (NumericLiteral (Left i)) -> literal NpmInt (A.toJSON i)
-      Literal _ (NumericLiteral (Right d)) -> literal NpmNumber (A.toJSON d)
-      Literal _ (StringLiteral s) -> case decodeString s of
-        Just text -> literal NpmString (A.String text)
-        Nothing -> Left (ss, "This string literal is not valid UTF-16 and cannot be passed to JavaScript.")
-      Literal _ (ObjectLiteral fields) -> ArgData . DataRecord <$> traverse (field known ss) fields
-      _ -> case known of
-        Just ty | Just _ <- splitFunction ty -> ArgCallback <$> callbackType ss ty
-                | otherwise -> ArgData <$> typeArgument ss ty
-        Nothing -> Left (ss, "The type of this argument is unknown. " <> annotate)
+  argument' i inputs' =
+    let var = srcTypeVar ("arg" <> T.pack (show i))
+    in case inputs' of
+      Nothing -> var
+      Just [] -> function unitType var
+      Just inputs -> foldr function var inputs
 
-  literal p value = Right (ArgData (DataLiteral p value))
-
-  field known ss (label, e) = do
-    key <- labelText ss (Label label)
-    go (known >>= recordFieldType (Label label)) ss e >>= \case
-      ArgData value -> pure (key, value)
-      ArgCallback{} -> Left (ss, "Pass callbacks as direct arguments, outside records.")
-
-splitFunction :: SourceType -> Maybe (SourceType, SourceType)
-splitFunction ty = case stripType ty of
-  TypeApp _ (TypeApp _ fn a) b | isConstructor C.Function fn -> Just (stripType a, stripType b)
-  _ -> Nothing
-
-callbackType :: SourceSpan -> SourceType -> Either (SourceSpan, Text) Callback
-callbackType ss original = collect [] original
+-- | Check the npm imports and calls of a desugared module. Returns it with
+-- concrete signatures, the adapters to emit and the imports they need.
+resolveNpm
+  :: MonadError MultipleErrors m
+  => (Module -> m Module)
+  -> ([A.Value] -> m (Either Text NpmReply))
+  -> [Call] -> Module -> m (Module, Maybe Text, UsedImports)
+resolveNpm infer check candidates desugared = do
+  (m@(Module ss comments mn ds exps), calls, reference) <- linkCalls candidates desugared
+  inferred <- if null calls then pure m else infer m
+  let args = argumentsByName calls inferred
+  direct <- parU calls $ \c -> (c.site,) <$> describe c.site (callRequest reference c (M.lookup c.binding args))
+  imports <- parU [(pos, name, package, ty) | ExternDeclaration (pos, _) name ty (NpmPackage package) <- ds] $ \(pos, name, package, ty) -> do
+    let (inputs, output) = unfoldFunction ty
+    (declared, values) <- describe pos $ case output of
+      TypeApp _ eff ret | eff == effectType -> (ret,) <$> traverse dataType inputs
+      _ -> Left $ "Unsupported type " <> pretty ty <> ". An npm import must return Effect, such as Int -> Effect String."
+    pure (declared, (pos, request name name (package' package) values))
+  case direct <> map snd imports of
+    [] -> pure (m, Nothing, M.empty)
+    sites@((pos, _) : _) -> check (map snd sites) >>= \case
+      Left message -> throwError $ npmError pos message
+      Right (Failed errors) -> throwError $ foldMap (\(i, message) -> npmError (fst (sites !! i)) message) errors
+      Right (Checked js checked) -> do
+        let (called, imported) = splitAt (length calls) checked
+            (signatures, objects) = foldMap (uncurry (resolve mn)) (zip calls called)
+            concrete (ExternDeclaration ann name _ NpmAdapter) = ExternDeclaration ann name (signatures M.! name) NpmAdapter
+            concrete d = d
+        zipWithM_ matches imports imported
+        pure (Module ss comments mn (objects <> map concrete ds) exps, Just js, if null calls then M.empty else supportImports ds)
   where
-  collect args ty
-    | Just (a, b) <- splitFunction ty = collect (a : args) b
-    | TypeApp _ eff ret <- ty, isConstructor effectType eff = finish (reverse args) True (stripType ret)
-    | otherwise = finish (reverse args) False ty
+  describe pos = either (throwError . npmError pos) pure
 
-  finish args isEffect ret = do
-    -- The single Unit argument of a nullary JS callback is supplied by the adapter.
-    inputs <- case args of
-      [arg] | isEffect && isConstructor unitType arg -> pure []
-      _ -> traverse input args
-    result <- case primitiveType ret of
-      Just p -> pure (Returns p)
-      Nothing | isEffect && isConstructor unitType ret -> pure ReturnsUnit
-              | Just i <- findIndex (sameVariable ret) args -> pure (Parameter i)
-              | otherwise -> Left (ss, "Unsupported callback result " <> pretty ret <> ". Use a primitive, Effect of a primitive or Effect Unit.")
-    pure (Callback inputs result isEffect)
+  matches (declared, (pos, _)) (CheckedCall actual _) = unless (fmap sortRows actual == Just (sortRows declared)) . throwError . npmError pos $
+    "TypeScript infers " <> maybe "a library object" pretty actual <> " for the result, which is not " <> pretty declared <> "."
 
-  input ty = case primitiveType ty of
-    Just NpmInt -> Left (ss, "JavaScript numbers passed to callbacks require Number instead of Int.")
-    Just p -> pure (Just p)
-    Nothing | sameVariable ty ty -> pure Nothing
-            | otherwise -> Left (ss, "Unsupported callback input " <> pretty ty <> ". Use Number, String or Boolean.")
+  sortRows = everywhereOnTypes $ \case
+    row@RCons{} -> rowFromList (rowToSortedList row)
+    ty -> ty
 
-  sameVariable (TUnknown _ a) (TUnknown _ b) = a == b
-  sameVariable (TypeVar _ a) (TypeVar _ b) = a == b
-  sameVariable _ _ = False
+  -- An opaque result has a private nominal type, so PureScript's own export
+  -- check keeps it inside the module.
+  resolve mn c (CheckedCall actual callbacks) =
+    let name = ProperName $ "$NpmObject" <> T.drop 8 (runIdent c.binding)
+        object = (srcTypeConstructor (Qualified (ByModuleName mn) name), [ExternDataDeclaration (c.site, []) name kindType])
+        (ret, objects) = maybe object (, []) actual
+        receiver = case c.target of { Method _ -> [Nothing]; Package _ -> [] }
+    in (M.singleton c.binding $ (c.site, []) <$ signature (receiver <> callbacks) (srcTypeApp effectType ret), objects)
 
--- | Describe an argument by its inferred type.
-typeArgument :: SourceSpan -> SourceType -> Either (SourceSpan, Text) NpmData
-typeArgument ss ty
-  | Just p <- primitiveType ty = Right (DataPrimitive p)
-  | Just row <- recordRow ty =
-      case rowToList (stripType row) of
-        (items, rest)
-          | isREmpty (stripType rest) -> DataRecord <$> traverse item items
-          | otherwise -> Left (ss, "The record type " <> pretty ty <> " is not closed. " <> annotate)
-  | hasVariables ty = Left (ss, "The type " <> pretty ty <> " of this argument is not fully determined. " <> annotate)
-  | otherwise = Left (ss, "Unsupported argument type " <> pretty ty <> ". Arguments must be Int, Number, String, Boolean or records of these.")
+-- | Generated signatures bypass name resolution, so their types would look
+-- like unused imports.
+supportImports :: [Declaration] -> UsedImports
+supportImports decls = M.fromListWith (<>)
+  [ (origin, [Qualified (maybe ByNullSourcePos ByModuleName alias) (TyName name)])
+  | ImportDeclaration _ origin _ alias <- decls
+  , TypeConstructor _ (Qualified (ByModuleName from) name) <- [effectType, promiseType, unionType]
+  , origin == from
+  ]
+
+request :: Ident -> Ident -> A.Value -> [A.Value] -> A.Value
+request name export from args = A.object ["binding" .= runIdent name, "member" .= runIdent export, "target" .= from, "args" .= args]
+
+package' :: Text -> A.Value
+package' specifier = tagged "package" ["specifier" .= specifier]
+
+tagged :: Text -> [Aeson.Pair] -> A.Value
+tagged tag fields = A.object (("tag" .= tag) : fields)
+
+-- | Name resolution tells the method of an npm value from the field of a
+-- record with the same name. The latter becomes an ordinary application.
+linkCalls :: MonadError MultipleErrors m => [Call] -> Module -> m (Module, [Call], Expr -> Maybe A.Value)
+linkCalls candidates m@(Module ss comments mn ds exps) = do
+  active <- foldM link S.empty candidates
+  let calls = filter (\c -> S.member c.binding active) candidates
+      fields = M.fromList [(c.binding, (grouping, mkString (runIdent c.member))) | c <- candidates, Method grouping <- [c.target], S.notMember c.binding active]
+      (restore, _, _) = everywhereOnValues id (field fields) id
+      kept (ExternDeclaration _ name _ NpmAdapter) = M.notMember name fields
+      kept _ = True
+      arities = M.fromList [(c.binding, c.arity) | c <- calls]
+      -- Only a direct argument or inline field refers to a call. PureScript
+      -- checks any other expression that mentions an npm value.
+      reference expr = case application expr of
+        (Var _ key, []) | Just call <- M.lookup key bound, M.member call arities -> Just $ tagged "result" ["call" .= runIdent call]
+        (Var _ (Qualified _ name), args) | M.lookup name arities == Just (length args) -> Just $ tagged "effect" ["call" .= runIdent name]
+        _ -> Nothing
+  pure (Module ss comments mn (if M.null fields then ds else restore <$> filter kept ds) (filter visible <$> exps), calls, reference)
   where
-  item i = do
-    key <- labelText ss i.rowListLabel
-    value <- typeArgument ss i.rowListType
-    pure (key, value)
+  -- A module without an export list exports every declaration.
+  visible = \case
+    ValueRef _ name -> notElem name (map binding candidates)
+    _ -> True
 
--- | Keep the outermost known type, unless an inner annotation is more
--- specific: it has no unresolved variables where the outer type has some.
-preferType :: Maybe SourceType -> SourceType -> Maybe SourceType
-preferType (Just outer) inner
-  | hasVariables outer, not (hasVariables inner) = Just inner
-preferType known inner = known <|> Just inner
+  bound = boundCalls ds
+  applied = argumentsByName candidates m
 
-hasVariables :: SourceType -> Bool
-hasVariables = everythingOnTypes (||) $ \case
-  TUnknown{} -> True
-  TypeVar{} -> True
-  Skolem{} -> True
-  ForAll{} -> True
-  _ -> False
+  link known c = case c.target of
+    Method _
+      | Just (receiver : _) <- M.lookup c.binding applied, (Var _ key, []) <- application receiver
+      , Just call <- M.lookup key bound, S.member call known -> pure $ S.insert c.binding known
+      | c.arity == 2 -> pure known
+      | otherwise -> throwError . npmError c.site $ "Bind the receiver of " <> runIdent c.member <> " from an npm call in a do block before calling this method."
+    Package _ -> pure $ S.insert c.binding known
 
-annotate :: Text
-annotate = "Annotate the input with a concrete type, such as (input :: String) or ({ async: false } :: { async :: Boolean })."
+  field fields (App (Var _ (Qualified _ name)) receiver)
+    | Just (Standalone, label) <- M.lookup name fields = Accessor label receiver
+  field fields (App outer (App (App (Var _ (Qualified _ name)) receiver) arg))
+    | Just (AfterFunction, label) <- M.lookup name fields = App (App outer (Accessor label receiver)) arg
+  field _ e = e
 
-recordRow :: SourceType -> Maybe SourceType
-recordRow ty = case stripType ty of
-  TypeApp _ record row | isConstructor C.Record record -> Just row
-  _ -> Nothing
-
-recordFieldType :: Label -> SourceType -> Maybe SourceType
-recordFieldType label ty = do
-  row <- recordRow ty
-  case filter ((== label) . rowListLabel) (fst (rowToList (stripType row))) of
-    i : _ -> Just i.rowListType
-    [] -> Nothing
-
-labelText :: SourceSpan -> Label -> Either (SourceSpan, Text) Text
-labelText ss (Label label) = case decodeString label of
-  Just text -> Right text
-  Nothing -> Left (ss, "A record label is not valid UTF-16 and cannot be passed to JavaScript.")
-
-preferSpan :: SourceSpan -> SourceSpan -> SourceSpan
-preferSpan NullSourceSpan fallback = fallback
-preferSpan ss _ = ss
-
--- | Decode the results and callback contexts of a batch into the complete
--- binding type of every call.
-parseResults :: ModuleName -> [Invocation] -> A.Object -> Aeson.Parser [CallResult]
-parseResults _ [] _ = pure []
-parseResults moduleName calls o = do
-  values <- o .: "results"
-  unless (length values == length calls) . fail $
-    "expected " <> show (length calls) <> " results, not " <> show (length values)
-  results <- sequence (zipWith3 (parseResult moduleName) [0 ..] (map callSpan calls) values)
-  entries <- o .:? "callbacks" .!= []
-  contexts <- M.fromList <$> traverse context entries
-  let types = V.fromList (map fst results)
-      earlier :: Int -> Aeson.Parser SourceType
-      earlier i = maybe (fail ("unknown call " <> show i)) pure (types V.!? i)
-      dataType = \case
-        DataPrimitive p -> pure (primitive p)
-        DataLiteral p _ -> pure (primitive p)
-        DataRecord fields -> recordType NullSourceAnn <$> traverse (traverse dataType) fields
-        DataReference (ValueOf i) -> earlier i
-        DataReference (EffectOf i) -> effect <$> earlier i
-      argType i (j, arg) = case arg of
-        ArgData d -> dataType d
-        ArgCallback cb -> maybe (fail ("missing callback contexts for call " <> show i)) (callbackSignature cb) (M.lookup (i, j) contexts)
-      signature (i, c, (result, opaque)) = do
-        -- A method's receiver is its first argument on the PureScript side.
-        receiver <- case c.callTarget of
-          Receiver r -> pure <$> earlier r
-          Export _ -> pure []
-        args <- traverse (argType i) (zip [0 :: Int ..] c.callArgs)
-        pure (CallResult (foldr function (effect result) (receiver <> args)) opaque)
-  traverse signature (zip3 [0 :: Int ..] calls results)
+-- | The call behind each variable of a statement @value <- call@.
+boundCalls :: [Declaration] -> M.Map (Qualified Ident) Ident
+boundCalls = foldMap collect
   where
-  context = A.withObject "callback context" $ \entry -> do
-    key <- (,) <$> entry .: "index" <*> entry .: "arg"
-    args <- entry .: "args" >>= traverse callbackInput
-    pure ((key :: (Int, Int)), args)
-  callbackInput = A.withText "callback parameter" $ \name ->
-    maybe (fail "unsupported callback parameter") pure $
-      find ((== name) . primitiveName) [NpmNumber, NpmString, NpmBoolean]
+  (collect, _, _, _, _) = everythingOnValues M.union (const mempty) bind (const mempty) (const mempty) (const mempty)
+  bind (App (App (Var _ (Qualified _ (Ident "bind"))) action) (Abs (VarBinder pos name) _))
+    | (Var _ (Qualified _ call), _) <- application action = M.singleton (Qualified (BySourcePos (spanStart pos)) name) call
+  bind _ = mempty
 
--- | The type of a callback, given the primitive inputs the worker found.
-callbackSignature :: Callback -> [NpmPrimitive] -> Aeson.Parser SourceType
-callbackSignature (Callback inputs result isEffect) actual = do
-  unless (length inputs == length actual && and (zipWith (\p a -> maybe True (== a) p) inputs actual)) $
-    fail "inconsistent callback parameters"
-  let args = if null actual then [unit] else map primitive actual
-  ret <- case result of
-    Returns p -> pure (primitive p)
-    ReturnsUnit -> pure unit
-    Parameter i -> maybe (fail "unknown callback result parameter") pure (lookup i (zip [0 ..] args))
-  pure (foldr function (if isEffect then effect ret else ret) args)
+-- | The arguments of every complete application of a call.
+argumentsByName :: [Call] -> Module -> M.Map Ident [Expr]
+argumentsByName calls = foldMap collect . getModuleDeclarations
   where
-  unit = TypeConstructor NullSourceAnn unitType
+  arities = M.fromList [(c.binding, c.arity) | c <- calls]
+  (collect, _, _, _, _) = everythingOnValues M.union (const mempty) complete (const mempty) (const mempty) (const mempty)
+  complete expr = case application expr of
+    (Var _ (Qualified _ name), args) | M.lookup name arities == Just (length args) -> M.singleton name args
+    _ -> mempty
 
--- | Decode the result of the call with the given index as a PureScript type
--- annotated with the call's span. Only the top level may be opaque, and it
--- must name its own call.
-parseResult :: ModuleName -> Int -> SourceSpan -> A.Value -> Aeson.Parser (SourceType, Maybe (ProperName 'TypeName))
-parseResult moduleName own ss = \case
-  A.Object o | [("opaque", value)] <- KM.toList o -> do
-    i <- A.parseJSON value
-    unless (i == own) . fail $ "the opaque result of call " <> show own <> " names call " <> show i
-    let name = ProperName (opaquePrefix <> T.pack (show i))
-    pure (TypeConstructor ann (Qualified (ByModuleName moduleName) name), Just name)
-  value -> (, Nothing) <$> go value
+application :: Expr -> (Expr, [Expr])
+application = go []
   where
-  ann = (ss, [])
-  go = \case
-    A.String name | Just ty <- lookup name named -> pure (TypeConstructor ann ty)
-    A.Object o -> case KM.toList o of
-      [("promise", inner)] -> TypeApp ann (TypeConstructor ann npmPromiseType) <$> go inner
-      [("union", members)] -> A.parseJSON members >>= \case
-        [a, b] -> (\x -> TypeApp ann (TypeApp ann (TypeConstructor ann npmUnionType) x)) <$> go a <*> go b
-        _ -> fail "expected a union of exactly two results"
-      [("record", A.Object fields)] ->
-        recordType ann <$> traverse (\(key, field) -> (Key.toText key,) <$> go field) (KM.toList fields)
-      _ -> fail $ "unsupported result " <> show (A.Object o)
-    other -> fail $ "unsupported result " <> show other
-  named = ("Unit", unitType) : [ (primitiveName p, primitiveConstructor p) | p <- [NpmNumber, NpmString, NpmBoolean] ]
+  go args e = case snd (strip e) of
+    App f arg -> go (arg : args) f
+    f -> (f, args)
 
-recordType :: SourceAnn -> [(Text, SourceType)] -> SourceType
-recordType ann fields = TypeApp ann (TypeConstructor ann C.Record) $
-  foldr (\(key, ty) row -> RCons ann (Label (mkString key)) ty row) (REmpty ann) fields
+-- | An expression without annotations, and its outermost type.
+strip :: Expr -> (Maybe SourceType, Expr)
+strip = \case
+  PositionedValue _ _ e -> strip e
+  TypedValue _ e ty -> (Just ty, snd (strip e))
+  e -> (Nothing, e)
 
-primitive :: NpmPrimitive -> SourceType
-primitive = TypeConstructor NullSourceAnn . primitiveConstructor
+callRequest :: (Expr -> Maybe A.Value) -> Call -> Maybe [Expr] -> Either Text A.Value
+callRequest reference c applied = case (c.target, applied) of
+  (Package specifier, Just args) -> from (package' specifier) args
+  (Method _, Just (receiver : args)) | Just value <- reference receiver -> from value args
+  _ -> Left "The arguments of this call are unknown."
+  where
+  from source args = request c.binding c.member source <$> traverse (argument reference) args
 
-effect :: SourceType -> SourceType
-effect = TypeApp NullSourceAnn (TypeConstructor NullSourceAnn effectType)
+-- | Describe a type-checked argument. Literals keep their values so that
+-- TypeScript can select overloads and report unknown fields.
+argument :: (Expr -> Maybe A.Value) -> Expr -> Either Text A.Value
+argument reference expr = case strip expr of
+  (Just ty, _) | Nothing <- reference expr, (inputs@(_ : _), output) <- unfoldFunction ty -> callback inputs output
+  _ -> value expr
+  where
+  value e | Just call <- reference e = pure call
+  value e = case strip e of
+    (_, Literal _ (BooleanLiteral b)) -> literal b
+    (_, Literal _ (NumericLiteral n)) -> either literal literal n
+    (_, Literal _ (StringLiteral s)) | Just text <- decodeString s -> literal text
+    (_, Literal _ (ObjectLiteral fields)) -> record fields value
+    (ty, _) -> maybe (Left "The type of this argument is unknown. Annotate it.") dataType ty
 
-primitiveType :: SourceType -> Maybe NpmPrimitive
-primitiveType ty = case stripType ty of
-  TypeConstructor _ name -> find ((== name) . primitiveConstructor) [NpmInt, NpmNumber, NpmString, NpmBoolean]
-  _ -> Nothing
+  literal :: A.ToJSON a => a -> Either Text A.Value
+  literal a = pure $ tagged "literal" ["value" .= a]
 
-primitiveConstructor :: NpmPrimitive -> Qualified (ProperName 'TypeName)
-primitiveConstructor = \case
-  NpmInt -> C.Int
-  NpmNumber -> C.Number
-  NpmString -> C.String
-  NpmBoolean -> C.Boolean
+record :: [(PSString, a)] -> (a -> Either Text A.Value) -> Either Text A.Value
+record fields describe = (\described -> tagged "record" ["fields" .= described]) <$> traverse field fields
+  where
+  field (label, a) = (,) <$> maybe (Left "A record label is not valid Unicode.") pure (decodeString label) <*> describe a
 
-primitiveName :: NpmPrimitive -> Text
-primitiveName = runProperName . disqualify . primitiveConstructor
+dataType :: SourceType -> Either Text A.Value
+dataType ty
+  | Just name <- lookup ty primitives = pure $ tagged "value" ["type" .= name]
+  | TypeApp _ rec row <- ty, rec == tyRecord, (items, rest) <- rowToList row, isREmpty rest =
+      record [(runLabel i.rowListLabel, i.rowListType) | i <- items] dataType
+  | otherwise = Left $ "Unsupported argument type " <> pretty ty
+      <> ". Use Int, Number, String, Boolean or a closed record of these. If the type is not determined, annotate the argument, such as (input :: String)."
 
-isConstructor :: Qualified (ProperName 'TypeName) -> SourceType -> Bool
-isConstructor name ty = case stripType ty of
-  TypeConstructor _ name' -> name == name'
-  _ -> False
+-- | An input without a type gets the one the library passes. The result may be
+-- such an input, as in @\\x -> x@.
+callback :: [SourceType] -> SourceType -> Either Text A.Value
+callback inputs output = do
+  names <- if inputs == [unitType] then pure [] else traverse input inputs
+  result <- case elemIndex ret inputs of
+    _ | Just name <- lookup ret primitives -> pure $ tagged "value" ["type" .= name]
+      | ret == unitType -> pure $ tagged "unit" []
+    Just i -> pure $ tagged "input" ["index" .= i]
+    Nothing -> Left $ "Unsupported callback result " <> pretty ret <> ". Use a primitive or Unit, optionally in Effect."
+  pure $ tagged "callback" ["inputs" .= names, "output" .= result, "effect" .= effectful]
+  where
+  (effectful, ret) = case output of
+    TypeApp _ eff ty | eff == effectType -> (True, ty)
+    _ -> (False, output)
+  input = \case
+    TUnknown _ _ -> pure Nothing
+    TypeVar _ _ -> pure Nothing
+    ty -> maybe (Left $ "Unsupported callback input " <> pretty ty <> ". Use Number, String or Boolean.") (pure . Just) (lookup ty primitives)
 
-stripType :: SourceType -> SourceType
-stripType = \case
-  ParensInType _ ty -> stripType ty
-  KindedType _ ty _ -> stripType ty
-  ty -> ty
-
-unsupported :: Text -> SourceType -> Text
-unsupported what ty = "Unsupported " <> what <> " " <> pretty ty <> "."
+unfoldFunction :: SourceType -> ([SourceType], SourceType)
+unfoldFunction (TypeApp _ (TypeApp _ fn a) b) | fn == tyFunction = first (a :) (unfoldFunction b)
+unfoldFunction ty = ([], ty)
 
 pretty :: SourceType -> Text
-pretty = T.pack . prettyPrintType maxBound
+pretty = T.stripEnd . T.pack . prettyPrintType maxBound
 
-opaquePrefix :: Text
-opaquePrefix = "$NpmRef"
-
--- | Whether a type is the private type of an opaque call result.
-isOpaqueType :: ProperName a -> Bool
-isOpaqueType (ProperName name) = opaquePrefix `T.isPrefixOf` name
-
-unitType, effectType, npmPromiseType, npmUnionType :: Qualified (ProperName 'TypeName)
-unitType = Qualified (ByModuleName (ModuleName "Data.Unit")) (ProperName "Unit")
-effectType = Qualified (ByModuleName (ModuleName "Effect")) (ProperName "Effect")
-npmPromiseType = Qualified (ByModuleName (ModuleName "JS.Npm")) (ProperName "Promise")
-npmUnionType = Qualified (ByModuleName (ModuleName "JS.Npm")) (ProperName "JSUnion")
-
--- | The types that call signatures may introduce, which the module must import.
-supportTypes :: [Qualified (ProperName 'TypeName)]
-supportTypes = [effectType, npmPromiseType, npmUnionType]
-
--- | Encode a worker request for the given absolute directory.
-encodeNpmRequest :: FilePath -> [NpmImport] -> [Invocation] -> BL.ByteString
-encodeNpmRequest directory imports calls = A.encode . A.object $
-  ["directory" .= directory]
-    <> ["imports" .= map encodeImport imports | not (null imports)]
-    <> concat [ ["calls" .= map encodeCall calls, "references" .= True] | not (null calls) ]
+-- | Name calls in type errors by the member they call.
+restoreNames :: [Call] -> MultipleErrors -> MultipleErrors
+restoreNames calls = onErrorMessages $ \(ErrorMessage hints err) -> ErrorMessage (map hint hints) err
   where
-  encodeImport i = A.object
-    [ "specifier" .= i.npmSpecifier
-    , "name" .= runIdent i.npmIdent
-    , "args" .= map primitiveName i.npmArgs
-    , "result" .= primitiveName i.npmResult
-    ]
-  encodeCall c = A.object $ target c.callTarget <> ["name" .= runIdent c.callName, "args" .= map encodeArg c.callArgs]
-  target = \case
-    Export specifier -> ["specifier" .= specifier]
-    Receiver i -> ["receiver" .= i]
-  encodeArg = \case
-    ArgData value -> encodeData value
-    ArgCallback (Callback inputs result isEffect) -> A.object ["callback" .= A.object
-      [ "args" .= map (fmap primitiveName) inputs
-      , "effect" .= isEffect
-      , "result" .= case result of
-          Returns p -> A.String (primitiveName p)
-          ReturnsUnit -> A.String "Unit"
-          Parameter i -> A.object ["param" .= i]
-      ]]
-  encodeData = \case
-    DataPrimitive p -> A.String (primitiveName p)
-    DataLiteral _ value -> A.object ["literal" .= value]
-    DataRecord fields -> A.object ["record" .= A.object [ Key.fromText key .= encodeData value | (key, value) <- fields ]]
-    DataReference (ValueOf i) -> A.object ["ref" .= i]
-    DataReference (EffectOf i) -> A.object ["invoke" .= i]
+  members = M.fromList [(c.binding, c.member) | c <- calls]
+  original name = M.findWithDefault name name members
+  (_, source, _) = everywhereOnValues id (\case { Var pos name -> Var pos (original <$> name); e -> e }) id
+
+  hint = \case
+    ErrorInExpression e -> ErrorInExpression (source e)
+    ErrorCheckingAccessor e prop -> ErrorCheckingAccessor (source e) prop
+    ErrorCheckingType e ty -> ErrorCheckingType (source e) ty
+    ErrorInferringType e -> ErrorInferringType (source e)
+    ErrorInForeignImport name -> ErrorInForeignImport (original name)
+    ErrorInApplication f ty a -> ErrorInApplication (source f) ty (source a)
+    other -> other

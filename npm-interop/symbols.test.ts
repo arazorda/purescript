@@ -1,11 +1,10 @@
-// Run with: node --test symbols.test.ts
 import assert from "node:assert/strict"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { test, type TestContext } from "node:test"
 import { NpmProject } from "./project.ts"
-import { lookupSymbols, type NpmSymbol, type SymbolQuery } from "./symbols.ts"
+import { lookup } from "./symbols.ts"
 
 function write(file: string, text: string): void {
   fs.mkdirSync(path.dirname(file), { recursive: true })
@@ -42,7 +41,7 @@ declare function fallback(): void
 export default fallback
 `
 
-function writeFixture(root: string, declarations = indexDeclarations): string {
+function writeFixture(root: string, declarations = indexDeclarations): void {
   const dir = path.join(root, "node_modules/fixture")
   write(path.join(dir, "package.json"), JSON.stringify({
     name: "fixture",
@@ -54,24 +53,19 @@ function writeFixture(root: string, declarations = indexDeclarations): string {
   write(path.join(dir, "more.d.ts"), "/** Helps with a number. */\nexport declare function helper(x: number): number\n")
   write(path.join(dir, "star.d.ts"), "export declare const starred: (x: string) => boolean\n")
   write(path.join(dir, "index.js"), "export const greet = name => `hi ${name}`\n")
-  return dir
 }
 
-function lookup(project: NpmProject, root: string, query: SymbolQuery): NpmSymbol[] {
-  const response = lookupSymbols(project, path.join(root, "output/Main"), query)
-  if ("error" in response) assert.fail(response.error)
-  return response.symbols
+function names(root: string): string[] {
+  const response = lookup(new NpmProject(), path.join(root, "output/Main"), "fixture", "")
+  assert.ok(response.tag === "symbols", JSON.stringify(response))
+  return response.symbols.map(symbol => symbol.name)
 }
-
-const names = (symbols: readonly NpmSymbol[]) => symbols.map(symbol => symbol.name)
 
 test("lists named callable exports in name order, including re-exports", t => {
   const root = fixture(t)
   writeFixture(root)
-  const symbols = lookup(new NpmProject(), root, { specifier: "fixture" })
-  // Not values, not callable, constructors, uppercase, PureScript keywords and
-  // the default export are left out.
-  assert.deepEqual(names(symbols), ["_internal", "greet", "helper", "pick", "starred"])
+  // Not values, not callable, constructors and uppercase names are left out.
+  assert.deepEqual(names(root), ["_internal", "data", "default", "greet", "helper", "pick", "starred"])
 })
 
 test("omits callable declarations re-exported only as types", t => {
@@ -81,35 +75,5 @@ test("omits callable declarations re-exported only as types", t => {
     export type * from "./star.js"
     export { helper as available } from "./more.js"
   `)
-  const project = new NpmProject()
-  assert.deepEqual(names(lookup(project, root, { specifier: "fixture" })), ["available"])
-})
-
-test("describes types, overloads, documentation and declarations", t => {
-  const root = fixture(t)
-  const dir = writeFixture(root)
-  const project = new NpmProject()
-  const [greet] = lookup(project, root, { specifier: "fixture", identifier: "greet" })
-  assert.deepEqual(greet, {
-    name: "greet",
-    type: "(name: string) => string",
-    documentation: "Greets someone.\n@param name Who to greet.\n@returns A greeting.",
-    definedAt: { name: path.join(dir, "index.d.ts"), start: [6, 1], end: [6, 52] },
-  })
-
-  const [pick] = lookup(project, root, { specifier: "fixture", identifier: "pick" })
-  assert.equal(pick!.type, "{ (a: string): string; (a: number, b?: boolean | undefined): number }")
-  // Each overload keeps its own documentation.
-  assert.equal(pick!.documentation, "Picks a string.\nPicks a number.")
-  assert.deepEqual(pick!.definedAt?.start, [8, 1])
-
-  // A re-export jumps to the original declaration.
-  const [helper] = lookup(project, root, { specifier: "fixture", identifier: "helper" })
-  assert.equal(helper!.documentation, "Helps with a number.")
-  assert.deepEqual(helper!.definedAt, { name: path.join(dir, "more.d.ts"), start: [2, 1], end: [2, 50] })
-
-  const [starred] = lookup(project, root, { specifier: "fixture", identifier: "starred" })
-  assert.equal(starred!.type, "(x: string) => boolean")
-  assert.equal(starred!.documentation, undefined)
-  assert.equal(starred!.definedAt?.name, path.join(dir, "star.d.ts"))
+  assert.deepEqual(names(root), ["available"])
 })

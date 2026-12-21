@@ -9,8 +9,7 @@
     "test": "tsc --noEmit && node --experimental-import-meta-resolve --test async.test.mjs *.test.ts",
     "test:native": "node --test native.test.mjs ide.test.mjs",
     "example": "cd spago-example && spago build --purs-args \"--npm-worker=../worker.ts\" && node verify.mjs",
-    "bench": "node benchmark.mjs",
-    "demo": "node demo.ts"
+    "bench": "node benchmark.mjs"
   },
   "dependencies": {
     "typescript": "5.9.3"

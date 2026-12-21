@@ -57,7 +57,6 @@ data ParserErrorType
   | ErrEmptyDo
   | ErrLexeme (Maybe String) [String]
   | ErrConstraintInForeignImportSyntax
-  | ErrNpmImportSpecifier
   | ErrUnsupportedCall
   | ErrEof
   | ErrCustom String
@@ -165,8 +164,6 @@ prettyPrintErrorMessage ParserErrorInfo {..} = case errType of
     basicError
   ErrConstraintInForeignImportSyntax ->
     "Constraints are not allowed in foreign imports. Omit the constraint instead and update the foreign module accordingly."
-  ErrNpmImportSpecifier ->
-    "Expected a non-empty npm package specifier made of valid Unicode, such as \"nanoid\""
   ErrUnsupportedCall ->
     "Calls with zero or several comma-separated arguments are only supported on a qualified name, such as Alias.member() or Alias.member(a, b), or on a method of a local variable, such as value.method() or value.method(a, b)"
   ErrToken

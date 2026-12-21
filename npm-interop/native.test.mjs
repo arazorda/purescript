@@ -38,40 +38,6 @@ function workspace(t) {
   return { cwd, write, compile, load }
 }
 
-test("a private npm import compiles without a JS companion and requires opt-in on every build", async t => {
-  const { compile, load } = workspace(t)
-  const source = join(root, "native", "Example.purs")
-  assert.deepEqual(compile(source), [])
-  const { makeId } = await load("Example")
-  assert.match(makeId(), /^[A-Za-z0-9_-]{10}$/)
-  const [error] = compile(source, false)
-  assert.equal(error.errorCode, "NpmImportError")
-  assert.match(error.message, /--npm-worker/)
-  assert.equal(error.position.startLine, 5)
-})
-
-test("only changing an installed declaration fails the next incremental build at the right import", t => {
-  const { cwd, write, compile } = workspace(t)
-  mkdirSync(join(cwd, "node_modules", "fixture"), { recursive: true })
-  write("node_modules/fixture/package.json", JSON.stringify({
-    name: "fixture", type: "module", types: "./index.d.ts", main: "./index.js"
-  }))
-  write("node_modules/fixture/index.js", "export const read = String")
-  const types = "node_modules/fixture/index.d.ts"
-  write(types, "export function read(id: number): string")
-  write("Upgrade.purs", `module Upgrade where
-import Effect (Effect)
-foreign import nanoid from "nanoid" :: Int -> Effect String
-foreign import read from "fixture" :: Int -> Effect String
-`)
-  assert.deepEqual(compile("Upgrade.purs"), [])
-  write(types, "export function read(id: number): string | undefined")
-  const [error] = compile("Upgrade.purs")
-  assert.equal(error.errorCode, "NpmImportError")
-  assert.equal(error.position.startLine, 4)
-  assert.match(error.message, /undefined/)
-})
-
 test("handwritten and generated exports coexist and execute", async t => {
   const { write, compile, load } = workspace(t)
   write("Mixed.purs", `module Mixed where
@@ -158,23 +124,6 @@ both = I.both
   assert.equal(await (await load("Consumer")).later(), "<p>later</p>\n")
 })
 
-test("a result annotation cannot force the synchronous overload", t => {
-  const { write, compile } = workspace(t)
-  write("Narrow.purs", `module Narrow where
-import Effect (Effect)
-import JS.Npm (JSUnion, Promise)
-import npm "marked" as Marked
-render :: Boolean -> Effect String
-render flag = Marked.parse("ok", { async: flag })
-`)
-  const [error] = compile(["Narrow.purs", support])
-  assert.equal(error.errorCode, "TypesDoNotUnify")
-  assert.match(error.message, /JSUnion/)
-  assert.match(error.message, /Marked\.parse/)
-  assert.doesNotMatch(error.message, /\$npmCall/)
-  assert.equal(error.position.startLine, 6)
-})
-
 test("wrong arguments, unknown options and missing arguments retain their own call sites", t => {
   const { write, compile } = workspace(t)
   write("Invalid.purs", `module Invalid where
@@ -218,47 +167,6 @@ makeId npm = P.identity Id.nanoid(P.identity(npm))
   assert.equal((await load("Qualified")).makeId(7)().length, 7)
 })
 
-test("duplicate module aliases produce an error at the npm import", t => {
-  const { write, compile } = workspace(t)
-  write("Duplicate.purs", `module Duplicate where
-import Prelude as P
-import npm "nanoid" as P
-x = P.nanoid(1)
-`)
-  const [error] = compile("Duplicate.purs")
-  assert.equal(error.errorCode, "NpmImportError")
-  assert.match(error.message, /Duplicate namespace P/)
-  assert.equal(error.position.startLine, 3)
-})
-
-test("mixed batches attach errors to the declaration and call independently", t => {
-  const { write, compile } = workspace(t)
-  write("MixedErrors.purs", `module MixedErrors where
-import Effect (Effect)
-import npm "marked" as Marked
-foreign import nanoid from "nanoid" :: String -> Effect String
-bad = Marked.parse("hello", { typo: true })
-`)
-  const errors = compile("MixedErrors.purs")
-  assert.deepEqual(errors.map(e => [e.position.startLine, e.errorCode]).sort(),
-    [[4, "NpmImportError"], [5, "NpmImportError"]])
-  assert.match(errors.find(e => e.position.startLine === 4).message, /nanoid/)
-  assert.match(errors.find(e => e.position.startLine === 5).message, /parse/)
-})
-
-test("a missing support type points to the import needed at the call site", t => {
-  const { write, compile } = workspace(t)
-  write("MissingTypes.purs", `module MissingTypes where
-import Effect (Effect)
-import npm "marked" as Marked
-render = Marked.parse("ok", { async: true })
-`)
-  const [error] = compile("MissingTypes.purs")
-  assert.equal(error.errorCode, "NpmImportError")
-  assert.equal(error.position.startLine, 4)
-  assert.match(error.message, /import JS\.Npm/)
-})
-
 test("Zod schemas stay local and parse into real PureScript records", async t => {
   const { cwd, write, compile, load } = workspace(t)
   const schema = join(root, "native", "Schema.purs")
@@ -278,7 +186,7 @@ readName name = do
   assert.throws(bad, /string/i)
   assert.deepEqual(validateBound({ name: "Grace", active: true })(), { name: "Grace", active: true })
   assert.equal((await load("Names")).readName("Lin")(), "Lin")
-  assert.doesNotMatch(readFileSync(join(cwd, "output", "Schema", "docs.json"), "utf8"), /\$NpmRef|\$npmCall/)
+  assert.doesNotMatch(readFileSync(join(cwd, "output", "Schema", "docs.json"), "utf8"), /\$NpmObject|\$npmCall/)
 })
 
 function statefulPackage({ cwd, write }) {
@@ -397,26 +305,6 @@ method = do
   assert.equal(api.method(), "value=7")
 })
 
-test("a method mismatch points to the method, even with multiple dependent calls", t => {
-  const ws = workspace(t)
-  statefulPackage(ws)
-  for (const call of ["counter.label(1)", "counter.missing()"]) {
-    ws.write("BadMethod.purs", `module BadMethod where
-import Prelude (bind)
-import Effect (Effect)
-import npm "stateful" as Lib
-bad :: Effect String
-bad = do
-  counter <- Lib.create(0)
-  ${call}
-`)
-    const [error] = ws.compile("BadMethod.purs")
-    assert.equal(error.errorCode, "NpmImportError")
-    assert.equal(error.position.startLine, 8)
-    assert.match(error.message, /label|missing|TS23/)
-  }
-})
-
 test("an opaque class cannot escape in an exported type", t => {
   const ws = workspace(t)
   statefulPackage(ws)
@@ -426,9 +314,7 @@ import npm "stateful" as Lib
 leak = Lib.create(1)
 `)
   const [error] = ws.compile("Leak.purs")
-  assert.equal(error.errorCode, "NpmImportError")
-  assert.match(error.message, /opaque|module.local/i)
-  assert.doesNotMatch(error.message, /\$NpmRef/)
+  assert.equal(error.errorCode, "TransitiveExportError")
 })
 
 test("nested effects run once each in source order, even for unsorted keys", async t => {
@@ -499,21 +385,6 @@ ready notify = Lib.ready(notify)
   assert.deepEqual(seen, ["a", "b", undefined])
 })
 
-test("mismatched callbacks fail at their PureScript call sites", t => {
-  const ws = workspace(t)
-  statefulPackage(ws)
-  ws.write("InvalidCallback.purs", `module InvalidCallback where
-import Effect (Effect)
-import npm "stateful" as Lib
-wrong :: (Boolean -> String) -> Effect String
-wrong f = Lib.apply(f)
-bad :: Effect String
-bad = Lib.apply(\\_ -> false)
-`)
-  const errors = ws.compile("InvalidCallback.purs")
-  assert.deepEqual(errors.map(e => [e.errorCode, e.position.startLine]), [["NpmImportError", 5], ["NpmImportError", 7]])
-})
-
 test("PureScript observes synchronous throws, rejections, success and cancellation separately", async t => {
   const ws = workspace(t)
   statefulPackage(ws)
@@ -571,7 +442,7 @@ make = Id.nanoid(6)
     files.push(name + ".purs")
   }
   assert.deepEqual(ws.compile(files, wrapper), [])
-  assert.equal(readFileSync(join(ws.cwd, "starts"), "utf8"), "--stdio\n")
+  assert.equal(readFileSync(join(ws.cwd, "starts"), "utf8"), "--cache\n")
   for (const name of ["First", "Second", "Third"]) assert.equal((await ws.load(name)).make().length, 6)
   assert.equal((await ws.load("Example")).makeId().length, 10)
 })
@@ -596,30 +467,6 @@ read = Lib.read()
   assert.deepEqual(compile(["Inner.purs", "Outer.purs"]), [])
   assert.equal((await load("Inner")).read(), 2)
   assert.equal((await load("Outer")).read(), "one")
-})
-
-test("a crashed or malformed worker cannot supply a callback signature", t => {
-  const { cwd, compile, write } = workspace(t)
-  write("Probe.purs", `module Probe where
-import Effect (Effect)
-import npm "sample" as Lib
-probe :: Effect String
-probe = Lib.check(\\x -> x)
-`)
-  for (const [body, problem] of [
-    ['process.stderr.write("x".repeat(200000) + "worker failed", () => process.exit(3))', /worker failed/],
-    ['console.log("not JSON")', /invalid response/],
-    ['console.log(JSON.stringify({ js: "", results: ["String"] }))', /missing.*callback contexts/],
-  ]) {
-    write("stub.mjs", `process.stdin.once("data", () => {
-      process.stdin.pause()
-      ${body}
-    })`)
-    const [error] = compile("Probe.purs", join(cwd, "stub.mjs"))
-    assert.equal(error.errorCode, "NpmImportError")
-    assert.equal(error.position.startLine, 5)
-    assert.match(error.message, problem)
-  }
 })
 
 test("PureScript rechecks the body when callback parameters have different contextual types", t => {

@@ -551,10 +551,10 @@ convertDeclaration fileName decl = case decl of
   DeclForeign _ _ _ frn ->
     pure $ case frn of
       ForeignValue (Labeled a _ b) ->
-        AST.ExternDeclaration ann (ident $ nameValue a) (convertType fileName b) Nothing
+        AST.ExternDeclaration ann (ident $ nameValue a) (convertType fileName b) AST.CompanionModule
       ForeignNpmValue (Labeled a _ b) ->
         AST.ExternDeclaration ann (ident . nameValue $ npmName a) (convertType fileName b)
-          (Just . Text.pack . decodeStringWithReplacement $ npmSpecifier a)
+          (AST.NpmPackage . Text.pack . decodeStringWithReplacement $ npmSpecifier a)
       ForeignData _ (Labeled a _ b) ->
         AST.ExternDataDeclaration ann (nameValue a) $ convertType fileName b
       ForeignKind _ a ->

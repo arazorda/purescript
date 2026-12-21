@@ -395,12 +395,16 @@ expr3 :: { Expr () }
 expr4 :: { Expr () }
   : expr5 { $1 }
   | expr4 expr5
-      { -- Record application/updates and parenthesized arguments can introduce
-        -- a function application associated to the right, so we need to
-        -- correct it.
-        appLeft $1 $2
+      { -- Record application/updates can introduce a function application
+        -- associated to the right, so we need to correct it.
+        case $2 of
+          ExprApp _ lhs rhs ->
+            ExprApp () (ExprApp () $1 lhs) rhs
+          _ -> ExprApp () $1 $2
       }
   | expr4 '@' typeAtom { ExprVisibleTypeApp () $1 $2 $3 }
+  | expr4 '(' ')' {% toExprCall $1 (Wrapped $2 Nothing $3) }
+  | expr4 '(' expr ',' sep(expr, ',') ')' {% toExprCall $1 (Wrapped $2 (Just (Separated $3 (($4, sepHead $5) : sepTail $5))) $6) }
 
 expr5 :: { Expr () }
   : expr6 { $1 }
@@ -420,35 +424,13 @@ expr5 :: { Expr () }
       {% addWarning (let (a,b) = guardedRange $7 in [a, b]) WarnDeprecatedCaseOfOffsideSyntax *> pure (ExprCase () (CaseOf $1 $2 $3 (pure ($5, $7)))) }
 
 expr6 :: { Expr () }
-  : exprSuffixes(expr7) { $1 }
-
--- An expression followed by record application, record update or a
--- parenthesized argument list. A '(' after an expression is always shifted
--- here so that `M.f()` and `M.f(a, b)` can be recognised. A single
--- parenthesized argument `f (a)` is parsed as an application of the
--- parenthesized expression, which may itself carry suffixes, so the result
--- is the same as parsing `(a)` as the start of the next argument.
-exprSuffixes(e) :: { Expr () }
-  : e %shift { $1 }
-  | e '{' '}' { ExprApp () $1 (ExprRecord () (Wrapped $2 Nothing $3)) }
-  | e '{' sep(recordUpdateOrLabel, ',') '}'
+  : expr7 %shift { $1 }
+  | expr7 '{' '}' { ExprApp () $1 (ExprRecord () (Wrapped $2 Nothing $3)) }
+  | expr7 '{' sep(recordUpdateOrLabel, ',') '}'
       {% toRecordFields $3 >>= \case
           Left xs -> pure $ ExprApp () $1 (ExprRecord () (Wrapped $2 (Just xs) $4))
           Right xs -> pure $ ExprRecordUpdate () $1 (Wrapped $2 xs $4)
       }
-  | e '(' ')' {% toExprCall $1 (Wrapped $2 Nothing $3) }
-  | e '(' expr ',' sep(expr, ',') ')' {% toExprCall $1 (Wrapped $2 (Just (consSeparated $3 ($4, $5))) $6) }
-  | e parensExpr6 { appLeft $1 $2 }
-
-parensExpr6 :: { Expr () }
-  : exprSuffixes(parensExpr7) { $1 }
-
-parensExpr7 :: { Expr () }
-  : parensAtom { $1 }
-  | parensAtom '.' sep(label, '.') { ExprRecordAccessor () (RecordAccessor $1 $2 $3) }
-
-parensAtom :: { Expr () }
-  : '(' expr ')' { ExprParens () (Wrapped $1 $2 $3) }
 
 expr7 :: { Expr () }
   : exprAtom { $1 }
@@ -466,7 +448,7 @@ exprAtom :: { Expr () }
   | number { uncurry (ExprNumber ()) $1 }
   | delim('[', expr, ',', ']') { ExprArray () $1 }
   | delim('{', recordLabel, ',', '}') { ExprRecord () $1 }
-  | parensAtom { $1 }
+  | '(' expr ')' { ExprParens () (Wrapped $1 $2 $3) }
 
 recordLabel :: { RecordLabeled (Expr ()) }
   : label {% fmap RecordPun . toName Ident $ lblTok $1 }
@@ -673,10 +655,7 @@ dataMembers :: { (DataMembers ()) }
 
 moduleImport :: { ModuleImport () }
   : importDecl { ModuleImportDecl $1 }
-  | 'import' 'npm' npmSpecifier 'as' moduleName { ModuleImportNpm (NpmImportDecl () $1 $2 (fst $3) (snd $3) $4 $5) }
-
-npmSpecifier :: { (SourceToken, PSString) }
-  : string {% checkNpmSpecifier $1 }
+  | 'import' 'npm' string 'as' moduleName { ModuleImportNpm (NpmImportDecl () $1 $2 (fst $3) (snd $3) $4 $5) }
 
 importDecl :: { ImportDecl () }
   : 'import' moduleName imports { ImportDecl () $1 $2 $3 Nothing }
@@ -713,7 +692,7 @@ decl :: { Declaration () }
   | ident manyOrEmpty(binderAtom) guardedDecl { DeclValue () (ValueBindingFields $1 $2 $3) }
   | fixity { DeclFixity () $1 }
   | 'foreign' 'import' ident '::' type {% when (isConstrained $5) (addFailure ([$1, $2, nameTok $3, $4] <> toList (flattenType $5)) ErrConstraintInForeignImportSyntax) *> pure (DeclForeign () $1 $2 (ForeignValue (Labeled $3 $4 $5))) }
-  | 'foreign' 'import' ident 'from' npmSpecifier '::' type {% do { when (isConstrained $7) (addFailure ([$1, $2, nameTok $3, $4, fst $5, $6] <> toList (flattenType $7)) ErrConstraintInForeignImportSyntax); pure (DeclForeign () $1 $2 (ForeignNpmValue (Labeled (NpmImport $3 $4 (fst $5) (snd $5)) $6 $7))) } }
+  | 'foreign' 'import' ident 'from' string '::' type {% do { when (isConstrained $7) (addFailure ([$1, $2, nameTok $3, $4, fst $5, $6] <> toList (flattenType $7)) ErrConstraintInForeignImportSyntax); pure (DeclForeign () $1 $2 (ForeignNpmValue (Labeled (NpmImport $3 $4 (fst $5) (snd $5)) $6 $7))) } }
   | 'foreign' 'import' 'data' properName '::' type { DeclForeign () $1 $2 (ForeignData $3 (Labeled (getProperName $4) $5 $6)) }
   | 'type' 'role' properName many(role) { DeclRole () $1 $2 (getProperName $3) $4 }
 

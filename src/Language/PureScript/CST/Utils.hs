@@ -18,7 +18,7 @@ import Language.PureScript.CST.Positions (TokenRange, binderRange, moduleImportR
 import Language.PureScript.CST.Traversals.Type (everythingOnTypes)
 import Language.PureScript.CST.Types
 import Language.PureScript.Names qualified as N
-import Language.PureScript.PSString (PSString, decodeString, mkString)
+import Language.PureScript.PSString (PSString, mkString)
 
 -- |
 -- A newtype for a qualified proper name whose ProperNameType has not yet been determined.
@@ -215,34 +215,16 @@ toConstraint = convertParens
       addFailure [tok1, tok2] ErrTypeInConstraint
       pure $ Constraint mempty (QualifiedName tok1 Nothing (N.ProperName "<unexpected")) []
 
--- | Checks the callee of a call with zero or several arguments. Supported
--- callees are qualified names (@Alias.member(a, b)@) and a single unquoted
--- field of a bare local variable (@value.method(a, b)@).
+-- | A call with zero or several arguments binds tighter than application, so
+-- @f M.g(a, b)@ passes the call to @f@.
 toExprCall :: Expr () -> Delimited (Expr ()) -> Parser (Expr ())
-toExprCall callee args = do
-  case callee of
-    ExprIdent _ (QualifiedName _ (Just _) _) -> pure ()
-    ExprRecordAccessor _ (RecordAccessor (ExprIdent _ (QualifiedName _ Nothing _)) _ (Separated (Label (SourceToken _ (TokLowerName [] _)) _) [])) -> pure ()
-    _ -> addFailure [wrpOpen args] ErrUnsupportedCall
-  pure $ ExprCall () callee args
-
--- | Applies a function to an argument whose left spine of applications was
--- built by a suffix rule (record application or a parenthesized argument),
--- re-associating the result to the left as an ordinary application.
-appLeft :: Expr () -> Expr () -> Expr ()
-appLeft fn = \case
-  ExprApp _ lhs rhs -> ExprApp () (appLeft fn lhs) rhs
-  arg -> ExprApp () fn arg
-
-consSeparated :: a -> (SourceToken, Separated a) -> Separated a
-consSeparated x (tok, Separated h t) = Separated x ((tok, h) : t)
-
--- | Reports an npm package specifier that is empty or not valid Unicode.
-checkNpmSpecifier :: (SourceToken, PSString) -> Parser (SourceToken, PSString)
-checkNpmSpecifier specifier@(tok, spec) = do
-  unless (maybe False (not . Text.null) $ decodeString spec) $
-    addFailure [tok] ErrNpmImportSpecifier
-  pure specifier
+toExprCall callee args = case callee of
+  ExprApp _ fn arg -> ExprApp () fn <$> toExprCall arg args
+  ExprIdent _ (QualifiedName _ (Just _) _) -> pure call
+  ExprRecordAccessor _ (RecordAccessor (ExprIdent _ (QualifiedName _ Nothing _)) _ (Separated (Label (SourceToken _ (TokLowerName [] _)) _) [])) -> pure call
+  _ -> addFailure [wrpOpen args] ErrUnsupportedCall $> call
+  where
+  call = ExprCall () callee args
 
 isConstrained :: Type a -> Bool
 isConstrained = everythingOnTypes (||) $ \case

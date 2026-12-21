@@ -172,7 +172,7 @@ data IdeEnvironment =
   { ideStateVar :: TVar IdeState
   , ideConfiguration :: IdeConfiguration
   , ideCacheDbTimestamp :: IORef (Maybe UTCTime)
-  , ideNpmWorker :: Maybe (FilePath, NpmSession)
+  , ideNpmSession :: Maybe NpmSession
   }
 
 type Ide m = (MonadIO m, MonadReader IdeEnvironment m)

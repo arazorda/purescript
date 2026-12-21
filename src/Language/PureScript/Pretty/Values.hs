@@ -16,7 +16,7 @@ import Data.List.NonEmpty qualified as NEL
 import Data.Monoid qualified as Monoid ((<>))
 import Data.Text qualified as T
 
-import Language.PureScript.AST (AssocList(..), Binder(..), CaseAlternative(..), Declaration(..), DoNotationElement(..), Expr(..), NpmTarget(..), Guard(..), GuardedExpr(..), Literal(..), PathNode(..), PathTree(..), TypeDeclarationData(..), pattern ValueDecl, WhereProvenance(..))
+import Language.PureScript.AST (AssocList(..), Binder(..), CaseAlternative(..), Declaration(..), DoNotationElement(..), Expr(..), Guard(..), GuardedExpr(..), Literal(..), PathNode(..), PathTree(..), TypeDeclarationData(..), pattern ValueDecl, WhereProvenance(..))
 import Language.PureScript.Crash (internalError)
 import Language.PureScript.Names (OpName(..), ProperName(..), Qualified(..), disqualify, runModuleName, showIdent)
 import Language.PureScript.Pretty.Common (before, beforeWithSpace, parensT)
@@ -66,12 +66,7 @@ prettyPrintValue d (ObjectUpdateNested o ps) = prettyPrintValueAtom (d - 1) o `b
     printNode (key, Leaf val) = prettyPrintUpdateEntry d key val
     printNode (key, Branch val) = textT (prettyPrintObjectKey key) `beforeWithSpace` prettyPrintUpdate val
 prettyPrintValue d (App val arg) = prettyPrintValueAtom (d - 1) val `beforeWithSpace` prettyPrintValueAtom (d - 1) arg
-prettyPrintValue d (NpmCall _ target member args) =
-  textT (name Monoid.<> "." Monoid.<> showIdent member) <> list '(' ')' (prettyPrintValue (d - 1)) args
-  where
-  name = case target of
-    NpmAlias alias -> runModuleName alias
-    NpmReceiver receiver -> showIdent receiver
+prettyPrintValue d (NpmCall _ _ member args) = textT (showIdent member) <> list '(' ')' (prettyPrintValue (d - 1)) args
 prettyPrintValue d (VisibleTypeApp val _) = prettyPrintValueAtom (d - 1) val
 prettyPrintValue d (Unused val) = prettyPrintValue d val
 prettyPrintValue d (Abs arg val) = text ('\\' : T.unpack (prettyPrintBinder arg) ++ " -> ") // moveRight 2 (prettyPrintValue (d - 1) val)

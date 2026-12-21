@@ -28,7 +28,7 @@ import Data.ByteString.Char8 qualified as BS8
 import Data.ByteString.Lazy.Char8 qualified as BSL8
 import GHC.IO.Exception (IOErrorType(..), IOException(..))
 import Language.PureScript.Ide (handleCommand)
-import Language.PureScript.Make.NpmSession (withNpmSession)
+import Language.PureScript.Make.NpmSession (newNpmSession)
 import Language.PureScript.Ide.Command (Command(..), commandName)
 import Language.PureScript.Ide.Util (decodeT, displayTimeSpec, encodeT, logPerf, runLogger)
 import Language.PureScript.Ide.Error (IdeError(..))
@@ -115,9 +115,10 @@ command = Opts.helper <*> subcommands where
     Opts.option Opts.auto (Opts.long "port" `mappend` Opts.short 'p' `mappend` Opts.value (4242 :: Integer))
 
   server :: ServerOptions -> IO ()
-  server opts'@(ServerOptions dir globs globsFromFile globsExcluded outputPath port logLevel worker editorMode polling noWatch) = withNpmSession $ \session -> do
+  server opts'@(ServerOptions dir globs globsFromFile globsExcluded outputPath port logLevel worker editorMode polling noWatch) = do
     when (logLevel == LogDebug || logLevel == LogAll)
       (putText "Parsed Options:" *> print opts')
+    npmSession <- traverse (newNpmSession . pure) worker
     maybe (pure ()) setCurrentDirectory dir
     ideState <- newTVarIO emptyIdeState
     cwd <- getCurrentDirectory
@@ -150,7 +151,7 @@ command = Opts.helper <*> subcommands where
         { ideStateVar = ideState
         , ideConfiguration = conf
         , ideCacheDbTimestamp = ts
-        , ideNpmWorker = fmap (\path -> (path, session)) worker
+        , ideNpmSession = npmSession
         }
     startServer port env
 

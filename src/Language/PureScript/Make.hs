@@ -4,7 +4,6 @@ module Language.PureScript.Make
   rebuildModule
   , rebuildModule'
   , make
-  , hasNpmImports
   , inferForeignModules
   , module Monad
   , module Actions
@@ -34,12 +33,12 @@ import Data.Map qualified as M
 import Data.Set qualified as S
 import Data.Text qualified as T
 import Debug.Trace (traceMarkerIO)
-import Language.PureScript.AST (Declaration(ExternDeclaration, NpmImportDeclaration), ErrorMessageHint(..), Module(..), SourceSpan(..), getModuleName, getModuleSourceSpan, importPrim)
+import Language.PureScript.AST (Declaration(..), ErrorMessageHint(..), ForeignSource(..), Module(..), SourceSpan(..), getModuleName, getModuleSourceSpan, importPrim)
 import Language.PureScript.Crash (internalError)
 import Language.PureScript.CST qualified as CST
 import Language.PureScript.Docs.Convert qualified as Docs
 import Language.PureScript.Environment (initEnvironment)
-import Language.PureScript.Errors (MultipleErrors, SimpleErrorMessage(..), addHint, defaultPPEOptions, errorMessage', errorMessage'', prettyPrintMultipleErrors, rethrow)
+import Language.PureScript.Errors (MultipleErrors, SimpleErrorMessage(..), addHint, defaultPPEOptions, errorMessage', errorMessage'', prettyPrintMultipleErrors, warnAndRethrow)
 import Language.PureScript.Externs (ExternsFile, applyExternsFileToEnvironment, moduleToExternsFile)
 import Language.PureScript.Linter (Name(..), lint, lintImports)
 import Language.PureScript.ModuleDependencies (DependencyDepth(..), moduleSignature, sortModules)
@@ -47,12 +46,12 @@ import Language.PureScript.Names (ModuleName, isBuiltinModuleName, runModuleName
 import Language.PureScript.Renamer (renameInModule)
 import Language.PureScript.Sugar (Env, collapseBindingGroups, createBindingGroups, desugar, desugarCaseGuards, externsEnv, primEnv)
 import Language.PureScript.TypeChecker (CheckState(..), emptyCheckState, typeCheckModule)
-import Language.PureScript.Make.BuildPlan (BuildJobResult(..), BuildPlan(..), CachePolicy(..), getResult)
+import Language.PureScript.Make.BuildPlan (BuildJobResult(..), BuildPlan(..), getResult)
 import Language.PureScript.Make.BuildPlan qualified as BuildPlan
 import Language.PureScript.Make.Cache qualified as Cache
 import Language.PureScript.Make.Actions as Actions
 import Language.PureScript.Make.Monad as Monad
-import Language.PureScript.Make.NpmCalls (Adapters(..), filterCallWarnings, linkCalls, lowerCalls, restoreCallNames, specializeCalls)
+import Language.PureScript.Make.Npm (hasNpmImports, lowerCalls, resolveNpm, restoreNames)
 import Language.PureScript.CoreFn qualified as CF
 import System.Directory (doesFileExist)
 import System.FilePath (replaceExtension)
@@ -92,32 +91,26 @@ rebuildModuleWithIndex
   -> m ExternsFile
 rebuildModuleWithIndex MakeActions{..} exEnv externs m@(Module _ _ moduleName _ _) moduleIndex = do
   progress $ CompilingModule moduleName moduleIndex
-  (lowered, candidates) <- lowerCalls m
+  (lowered, npmCalls) <- lowerCalls m
   let env = foldl' (flip applyExternsFileToEnvironment) initEnvironment externs
       withPrim = importPrim lowered
   lint withPrim
 
-  ((Module ss coms _ elaborated exps, env', adapters), nextVar) <- runSupplyT 0 $ do
-    (raw, (exEnv', usedImports)) <- runStateT (desugar externs withPrim) (exEnv, mempty)
-    (desugared, calls, bound) <- linkCalls candidates lowered raw
+  ((Module ss coms _ elaborated exps, env', npmJs), nextVar) <- runSupplyT 0 $ do
+    (desugared, (exEnv', usedImports)) <- runStateT (desugar externs withPrim) (exEnv, mempty)
     let modulesExports = (\(_, _, exports) -> exports) <$> exEnv'
-        check modl = rethrow (restoreCallNames calls) $
-          runStateT (typeCheckModule modulesExports modl) (emptyCheckState env)
-    -- Resolve overloads from the arguments alone. The probe uses unrelated
-    -- type variables for each argument and result. Never export that state.
-    (resolved, adapters, supportImports) <- if null calls
-      then pure (desugared, Adapters S.empty T.empty, M.empty)
-      else do
-        (probe, _) <- censor (const mempty) (check desugared)
-        lift $ specializeCalls env (inferNpmCalls moduleName) calls bound desugared probe
-    (checked, CheckState{..}) <- censor (filterCallWarnings calls) (check resolved)
+        typeCheck modl = warnAndRethrow (restoreNames npmCalls) $
+          runStateT (typeCheckModule modulesExports modl) $ emptyCheckState env
+        inferArguments = censor (const mempty) . fmap fst . typeCheck
+    (resolved, npmJs, npmTypes) <- resolveNpm inferArguments (lift . checkNpm moduleName) npmCalls desugared
+    (checked, CheckState{..}) <- typeCheck resolved
     let usedImports' = foldl' (flip $ \(fromModuleName, newtypeCtorName) ->
-          M.alter (Just . (fmap DctorName newtypeCtorName :) . fold) fromModuleName) (M.unionWith (<>) usedImports supportImports) checkConstructorImportsForCoercible
+          M.alter (Just . (fmap DctorName newtypeCtorName :) . fold) fromModuleName) (M.unionWith (<>) npmTypes usedImports) checkConstructorImportsForCoercible
     -- Imports cannot be linted before type checking because we need to
     -- known which newtype constructors are used to solve Coercible
     -- constraints in order to not report them as unused.
     censor (addHint (ErrorInModule moduleName)) $ lintImports checked exEnv' usedImports'
-    return (checked, checkEnv, adapters)
+    return (checked, checkEnv, npmJs)
 
   -- desugar case declarations *after* type- and exhaustiveness checking
   -- since pattern guards introduces cases which the exhaustiveness checker
@@ -131,7 +124,7 @@ rebuildModuleWithIndex MakeActions{..} exEnv externs m@(Module _ _ moduleName _ 
       (optimized, nextVar'') = runSupply nextVar' $ CF.optimizeCoreFn corefn
       (renamedIdents, renamed) = renameInModule optimized
       exts = moduleToExternsFile mod' env' renamedIdents
-  ffiCodegen adapters elaborated renamed
+  ffiCodegen npmJs renamed { CF.moduleForeign = [name | ExternDeclaration _ name _ CompanionModule <- elaborated] }
 
   -- It may seem more obvious to write `docs <- Docs.convertModule m env' here,
   -- but I have not done so for two reasons:
@@ -140,10 +133,7 @@ rebuildModuleWithIndex MakeActions{..} exEnv externs m@(Module _ _ moduleName _ 
   -- a bug in the compiler, which should be reported as such.
   -- 2. We do not want to perform any extra work generating docs unless the
   -- user has asked for docs to be generated.
-  let docsInput = case lowered of
-        Module pos cs mn ds Nothing | not (null candidates) -> Module pos cs mn ds exps
-        _ -> lowered
-      docs = case Docs.convertModule externs exEnv env' docsInput of
+  let docs = case Docs.convertModule externs exEnv env' lowered of
                Left errs -> internalError $
                  "Failed to produce docs for " ++ T.unpack (runModuleName moduleName)
                  ++ "; details:\n" ++ prettyPrintMultipleErrors defaultPPEOptions errs
@@ -168,9 +158,7 @@ make ma@MakeActions{..} ms = do
 
   (buildPlan, newCacheDb) <- BuildPlan.construct ma cacheDb (sorted, graph)
 
-  -- Node and TypeScript resolve packages from the output tree. Install its
-  -- ESM manifest before checking imports so the first build sees the same
-  -- package scope as the emitted modules and the next build.
+  -- Npm checks resolve packages in the scope of this manifest.
   writePackageJson
 
   -- Limit concurrent module builds to the number of capabilities as
@@ -198,18 +186,22 @@ make ma@MakeActions{..} ms = do
       `onException` BuildPlan.markComplete buildPlan moduleName (BuildJobFailed mempty)
 
   -- Wait for all threads to complete, and collect results (and errors).
-  results <- BuildPlan.collectResults buildPlan
-  let splitResults = \case
-        BuildJobSucceeded _ _ exts -> Right exts
-        BuildJobFailed errs -> Left errs
-        BuildJobSkipped -> Left mempty
-      (failures, successes) = M.mapEither splitResults results
+  (failures, successes) <-
+    let
+      splitResults = \case
+        BuildJobSucceeded _ exts ->
+          Right exts
+        BuildJobFailed errs ->
+          Left errs
+        BuildJobSkipped ->
+          Left mempty
+    in
+      M.mapEither splitResults <$> BuildPlan.collectResults buildPlan
 
-  -- A changed .d.ts or worker must invalidate a previous success even if
-  -- none of the PureScript or companion JS inputs changed.
-  let reusable (BuildJobSucceeded CacheInputs _ _) = True
-      reusable _ = False
-  writeCacheDb $ Cache.removeModules (M.keysSet (M.filter (not . reusable) results)) newCacheDb
+  -- Write the updated build cache database to disk
+  -- except for npm modules, whose packages it does not track
+  let npmModules = S.fromList [getModuleName m | (_, Right m) <- map CST.resFull toBeRebuilt, hasNpmImports m]
+  writeCacheDb $ Cache.removeModules (M.keysSet failures <> npmModules) newCacheDb
 
   -- If generating docs, also generate them for the Prim modules
   outputPrimDocs
@@ -295,19 +287,10 @@ make ma@MakeActions{..} ms = do
               rebuildModuleWithIndex ma env externs m (Just (idx, cnt))
             liftBase $ traceMarkerIO $ T.unpack (runModuleName moduleName) <> " end"
             return extsAndWarnings
-          let policy = if hasNpmImports m then RecheckNpm else CacheInputs
-          return $ BuildJobSucceeded policy (pwarnings' <> warnings) exts
+          return $ BuildJobSucceeded (pwarnings' <> warnings) exts
         Nothing -> return BuildJobSkipped
 
     BuildPlan.markComplete buildPlan moduleName result
-
--- | The ordinary source cache cannot validate external npm dependencies.
-hasNpmImports :: Module -> Bool
-hasNpmImports (Module _ _ _ decls _) = any isNpmImport decls
-  where
-  isNpmImport (ExternDeclaration _ _ _ (Just _)) = True
-  isNpmImport NpmImportDeclaration{} = True
-  isNpmImport _ = False
 
 -- | Infer the module name for a module by looking for the same filename with
 -- a .js extension.

@@ -16,7 +16,9 @@ import Data.Set qualified as S
 import Data.Time qualified as Time
 import Data.Text qualified as Text
 import Language.PureScript qualified as P
+import Language.PureScript.Make (ffiCodegen')
 import Language.PureScript.Make.Cache (CacheInfo(..), normaliseForCache)
+import Language.PureScript.Make.Npm (hasNpmImports)
 import Language.PureScript.CST qualified as CST
 
 import Language.PureScript.Ide.Error (IdeError(..))
@@ -66,29 +68,24 @@ rebuildFile file actualFile codegenTargets runOpenBuild = do
   -- Externs files must be sorted ahead of time, so that they get applied
   -- in the right order (bottom up) to the 'Environment'.
   externs <- logPerf (labelTimespec "Sorting externs") (sortExterns m =<< getExternFiles)
-  env <- ask
-  let outputDirectory = confOutputPath (ideConfiguration env)
-      worker = ideNpmWorker env
-      options = P.defaultOptions { P.optionsCodegenTargets = codegenTargets, P.optionsNpmWorker = fst <$> worker }
+  outputDirectory <- confOutputPath . ideConfiguration <$> ask
+  npm <- maybe identity (P.withNpm outputDirectory) . ideNpmSession <$> ask
   -- For rebuilding, we want to 'RebuildAlways', but for inferring foreign
   -- modules using their file paths, we need to specify the path in the 'Map'.
   let filePathMap = M.singleton moduleName (Left P.RebuildAlways)
   let pureRebuild = fp == ""
   let modulePath = if pureRebuild then fp' else file
   foreigns <- P.inferForeignModules (M.singleton moduleName (Right modulePath))
-  let session = snd <$> worker
-      makeEnv = shushProgress $
-        if pureRebuild
-          then P.buildMakeActionsForBuffer session outputDirectory filePathMap foreigns
-          else P.buildMakeActionsWithNpm session outputDirectory filePathMap foreigns False
+  let makeEnv = npm (P.buildMakeActions outputDirectory filePathMap foreigns False)
+        & (if pureRebuild then enableForeignCheck foreigns codegenTargets . shushCodegen else identity)
+        & shushProgress
   -- Rebuild the single module using the cached externs
   (result, warnings) <- logPerf (labelTimespec "Rebuilding Module") $
-    liftIO $ P.runMake options do
+    liftIO $ P.runMake (P.defaultOptions { P.optionsCodegenTargets = codegenTargets }) do
       newExterns <- P.rebuildModule makeEnv externs m
       unless pureRebuild $
-        -- Match the CLI's RecheckNpm policy, even when replacing an older
-        -- ordinary module that already has an entry in the source cache.
-        if P.hasNpmImports m
+        -- As in Make, the cache does not track npm packages
+        if hasNpmImports m
           then P.readCacheDb' outputDirectory >>= P.writeCacheDb' outputDirectory . M.delete moduleName
           else updateCacheDb codegenTargets outputDirectory file actualFile moduleName
       pure newExterns
@@ -100,11 +97,7 @@ rebuildFile file actualFile codegenTargets runOpenBuild = do
       insertExterns newExterns
       void populateVolatileState
       _ <- updateCacheTimestamp
-      -- An unqualified export list is already open. Avoid checking a second
-      -- time, particularly when that would mean another TypeScript batch.
-      case m of
-        P.Module _ _ _ _ Nothing -> cacheRebuild newExterns
-        _ -> runOpenBuild (rebuildModuleOpen options makeEnv externs m)
+      runOpenBuild (rebuildModuleOpen makeEnv externs m)
       pure (RebuildSuccess (CST.toMultipleWarnings fp pwarnings <> warnings))
 
 -- | When adjusting the cache db file after a rebuild we always pick a
@@ -172,13 +165,12 @@ rebuildFileSync fp fp' ts = rebuildFile fp fp' ts syncRun
 -- inside the rebuild cache
 rebuildModuleOpen
   :: (Ide m, MonadLogger m)
-  => P.Options
-  -> P.MakeActions P.Make
+  => P.MakeActions P.Make
   -> [P.ExternsFile]
   -> P.Module
   -> m ()
-rebuildModuleOpen options makeEnv externs m = void $ runExceptT do
-  (openResult, _) <- liftIO $ P.runMake options $
+rebuildModuleOpen makeEnv externs m = void $ runExceptT do
+  (openResult, _) <- liftIO $ P.runMake P.defaultOptions $
     P.rebuildModule (shushProgress (shushCodegen makeEnv)) externs (openModuleExports m)
   case openResult of
     Left _ ->
@@ -197,7 +189,17 @@ shushProgress ma =
 shushCodegen :: Monad m => P.MakeActions m -> P.MakeActions m
 shushCodegen ma =
   ma { P.codegen = \_ _ _ -> pure ()
-     , P.ffiCodegen = \_ _ _ -> pure ()
+     , P.ffiCodegen = \_ _ -> pure ()
+     }
+
+-- | Enables foreign module check without actual codegen.
+enableForeignCheck
+  :: M.Map P.ModuleName FilePath
+  -> S.Set P.CodegenTarget
+  -> P.MakeActions P.Make
+  -> P.MakeActions P.Make
+enableForeignCheck foreigns codegenTargets ma =
+  ma { P.ffiCodegen = \_ -> ffiCodegen' foreigns codegenTargets Nothing
      }
 
 -- | Returns a topologically sorted list of dependent ExternsFiles for the given

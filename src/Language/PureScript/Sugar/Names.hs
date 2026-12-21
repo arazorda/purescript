@@ -219,9 +219,9 @@ renameInModule imports (Module modSS coms mn decls exps) =
     fmap (bound,) $
       TypeDeclaration . TypeDeclarationData sa name
         <$> updateTypesEverywhere ty
-  updateDecl bound (ExternDeclaration sa name ty npm) =
+  updateDecl bound (ExternDeclaration sa name ty source) =
     fmap (M.insert name (spanStart $ fst sa) bound,) $
-      (\ty' -> ExternDeclaration sa name ty' npm)
+      (\ty' -> ExternDeclaration sa name ty' source)
         <$> updateTypesEverywhere ty
   updateDecl bound (ExternDataDeclaration sa name ki) =
     fmap (bound,) $
