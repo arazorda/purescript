@@ -17,7 +17,7 @@ makeId = nanoid 10
 
 ## Current status and how to run it
 
-**Milestones 1 through 4 pass locally.** The latest run passed 1,348 Haskell examples, 64 TypeScript and runtime tests, and 34 native integration tests. Milestone 5 covers editor and build tool integration.
+**Milestones 1 through 5 pass locally.** The latest run passed 1,348 Haskell examples, 76 TypeScript and runtime tests, and 38 native integration tests including four live IDE tests. See the [editor guide](npm-interop/IDE.md) for completion, documentation, go-to-definition and diagnostics.
 
 The compiler supports [checked imports](npm-interop/native/Example.purs), [direct calls](npm-interop/native/Direct.purs), [methods on opaque results](npm-interop/native/Schema.purs) and [callbacks](npm-interop/native/Callbacks.purs). A direct call asks TypeScript to infer its result from the arguments. It needs no companion JS file or PureScript foreign signature.
 
@@ -72,11 +72,11 @@ On a fresh checkout, use Stack on your PATH instead. The build and test commands
 npm --prefix npm-interop ci
 npm --prefix npm-interop test
 stack build --fast purescript:exe:purs
-stack exec -- node --test npm-interop/native.test.mjs
+stack exec -- npm --prefix npm-interop run test:native
 stack test --fast
 ```
 
-The [native tests](npm-interop/native.test.mjs) fetch Effect and Prelude using Spago. They compile and execute real packages and change installed declarations between builds. To use a specific compiler, set `PURS` to its absolute path.
+The [IDE tests](npm-interop/ide.test.mjs) start the fork on temporary loopback ports and use real editor commands. The [native tests](npm-interop/native.test.mjs) fetch Effect and Prelude using Spago. They compile and execute real packages and change installed declarations between builds. To use a specific compiler, set `PURS` to its absolute path.
 
 To run the direct call and Zod examples with this checkout, first run the native tests so the demo dependencies are available. Then run these commands from the repository root.
 
@@ -96,6 +96,14 @@ purs compile 'src/**/*.purs' '.spago/p/*/src/**/*.purs' /absolute/path/to/npm-in
 ```
 
 The flag names a script the compiler executes with Node. Use a trusted worker. Resolution starts in the emitted module's directory, so the output must be able to resolve the intended package. The [worker](npm-interop/worker.ts) uses TypeScript 5.9.3 with strict NodeNext checking. Explicit foreign imports still require primitive inputs and an `Effect` returning `String`, `Number` or `Boolean`.
+
+To build and run the [Spago example](npm-interop/spago-example/src/Token.purs) from the repository root, use the fork on PATH or run the command below. It creates an ID with nanoid, validates it with Zod and checks the returned string.
+
+```sh
+stack exec -- npm --prefix npm-interop run example
+```
+
+For your own Spago project, pass the complete option as a single argument. With Spago 1.0.4 the command is `spago build --purs-args "--npm-worker=/absolute/path/to/worker.ts"`. Use the same script and output directory for `purs ide server`. The [Spago workspace](npm-interop/spago-example/spago.yaml) selects the PureScript package set. The [npm project](npm-interop/package.json) supplies the JS packages and passes the flag through its example script.
 
 The older [stock compiler demo](npm-interop/demo.ts) still works with `npm --prefix npm-interop run demo`. It supplies the signature by hand and writes an ignored adapter next to its source. The native example is separate so this file cannot hide missing compiler output.
 
@@ -152,7 +160,12 @@ echo input = do
 
 ## Fifth milestone — integrate the editor and build tools
 
-Use the same resolver for `purs ide`, completion, documentation, go-to-definition and diagnostics. Index available exports without generating bindings for every symbol. Measure cold builds, incremental edits, worker memory and successful calls on representative projects before adding Spago configuration.
+1. [x] **Share resolution across the IDE.** Start `purs ide server` with `--npm-worker PATH` to share one lazy checker between editor requests and rebuilds. The [server](app/Command/Ide.hs) and compiler use the same project options, package identity checks and output directory. Requests without npm imports or lookups need no Node worker.
+2. [x] **Index callable exports on demand.** The [symbol index](npm-interop/symbols.ts) uses one virtual namespace import per package lookup. It filters names, checks value availability and asks TypeScript for call signatures, JSDoc and declaration spans. It generates no bindings, writes no files and never executes package code.
+3. [x] **Expose the index through editor commands.** Add `params.npm` to `complete` or `type`. Resolve an alias from the current module or supply the specifier for a new import. Existing completion responses include `documentation` and `definedAt`. The [IDE guide](npm-interop/IDE.md) includes runnable examples. An editor client must send the new parameter. This version indexes package exports only. Methods on intermediate objects remain outside the index.
+4. [x] **Check editor buffers.** The [rebuild path](src/Language/PureScript/Ide/Rebuild.hs) type-checks direct calls and declared imports in saved files and unsaved buffers. Only a saved build emits code and updates the on-disk cache. Reuse the first pass's externs when all declarations are already exported.
+5. [x] **Measure build behavior.** The [benchmark](npm-interop/benchmark.mjs) runs seven scenarios with installed packages and a local dependency whose declaration changes. It checks the emitted code after every successful build and verifies the expected diagnostic for the breaking change. See the [measurements and reproduction steps](npm-interop/BENCHMARK.md).
+6. [x] **Build through Spago.** The [example](npm-interop/spago-example/spago.yaml) uses Spago's existing `--purs-args` option with the fork. This keeps the npm worker opt-in and leaves stock compiler workspaces unchanged.
 
 ## Design boundaries
 
