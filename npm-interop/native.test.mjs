@@ -379,14 +379,21 @@ import Effect (Effect)
 import npm "stateful" as Lib
 plain :: { label :: String -> String } -> String
 plain schema = schema.label("ordinary")
+apply :: (String -> String) -> String -> String
+apply f x = f x
+grouped :: { label :: String -> String } -> String
+grouped schema = apply schema.label("field")
+keep :: Effect String -> Effect String
+keep x = x
 method :: Effect String
 method = do
   schema <- Lib.create(7)
-  schema.label("value=")
+  keep schema.label("value=")
 `)
   assert.deepEqual(ws.compile("Shadow.purs"), [])
   const api = await ws.load("Shadow")
   assert.equal(api.plain({ label: s => s.toUpperCase() }), "ORDINARY")
+  assert.equal(api.grouped({ label: s => s.toUpperCase() }), "FIELD")
   assert.equal(api.method(), "value=7")
 })
 

@@ -31,7 +31,8 @@ import Language.PureScript.Linter.Imports (UsedImports)
 import Language.PureScript.Names (Ident(..), Name(..), ModuleName, Qualified(..), QualifiedBy(..), pattern ByNullSourcePos, runIdent, runModuleName)
 import Language.PureScript.Types (Type(TypeConstructor), everythingOnTypes, quantify, srcTypeVar)
 
-data Target = Package ModuleName Text | Method Ident
+data Target = Package ModuleName Text | Method Ident Grouping
+data Grouping = Standalone | AfterFunction
 
 -- The key is the binder position assigned by PureScript name resolution,
 -- so equally named variables in different scopes cannot share a handle.
@@ -77,27 +78,27 @@ lowerExpr
   => M.Map ModuleName Text -> Expr -> StateT (Int, [Call]) m Expr
 lowerExpr packages expr = case expr of
   NpmCall pos (NpmReceiver receiver) name args ->
-    direct pos (Method receiver) name (Var pos (Qualified ByNullSourcePos receiver) : args)
+    direct pos (Method receiver Standalone) name (Var pos (Qualified ByNullSourcePos receiver) : args)
   NpmCall pos (NpmAlias alias) name args -> case M.lookup alias packages of
     Nothing -> throwError $ errorMessage' pos $ NpmImportError $
       "No npm import with alias " <> runModuleName alias <> "."
     Just package -> direct pos (Package alias package) name args
   -- A single parenthesized argument parses as ordinary left-associative
-  -- application. In "g M.f(x)" recover "g (M.f(x))" only for an npm alias.
+  -- application. Group the call first, then undo that for ordinary fields.
   App fn (PositionedValue end _ (Parens value))
-    | (apply, Var pos (Qualified (ByModuleName alias) name)) <- callee fn
+    | (apply, _, Var pos (Qualified (ByModuleName alias) name)) <- callee fn
     , Just package <- M.lookup alias packages ->
         apply <$> direct (widenSourceSpan pos end) (Package alias package) name [value]
     | not (M.null packages)
-    , Accessor label receiver <- unposition fn
+    , (apply, grouping, Accessor label receiver) <- callee fn
     , Var pos (Qualified ByNullSourcePos obj) <- unposition receiver
     , Just name <- decodeString label ->
-        direct (widenSourceSpan pos end) (Method obj) (Ident name) [receiver, value]
+        apply <$> direct (widenSourceSpan pos end) (Method obj grouping) (Ident name) [receiver, value]
   _ -> pure expr
   where
   callee e = case unposition e of
-    App outer f -> (App outer, unposition f)
-    f -> (id, f)
+    App outer f -> (App outer, AfterFunction, unposition f)
+    f -> (id, Standalone, f)
 
   unposition (PositionedValue _ _ e) = unposition e
   unposition e = e
@@ -140,7 +141,7 @@ linkCalls candidates source (Module ss comments mn ds exps) = do
       args = argumentsByName candidates ds
       enabled known c = case c.target of
         Package{} -> pure (S.insert c.binding known)
-        Method receiver
+        Method receiver _
           | Just (obj : _) <- M.lookup c.binding args
           , (Var _ key, []) <- application obj
           , Just producer <- M.lookup key origins
@@ -153,12 +154,17 @@ linkCalls candidates source (Module ss comments mn ds exps) = do
       mapping = M.fromList (zip (map binding kept) (map callName [0..]))
       calls = zipWith (\i c -> c { binding = callName i }) [0..] kept
       bound = M.mapMaybe (flip M.lookup mapping) origins
-      dropped = M.fromList [(c.binding, c.member) | c <- candidates, S.notMember c.binding active]
+      dropped = M.fromList
+        [ (c.binding, (grouping, mkString (runIdent c.member)))
+        | c <- candidates, Method _ grouping <- [c.target], S.notMember c.binding active ]
       -- Rename only after restoring field applications, since the new names
       -- may coincide with an old, discarded placeholder.
       (restore, _, _) = everywhereOnValues id field id
-      field (App (Var _ (Qualified _ name)) obj) | Just label <- M.lookup name dropped =
-        Accessor (mkString (runIdent label)) obj
+      field (App (Var _ (Qualified _ name)) obj)
+        | Just (Standalone, label) <- M.lookup name dropped = Accessor label obj
+      -- Ordinary "g r.f(x)" means "(g r.f) x", even beside npm methods.
+      field (App outer (App (App (Var _ (Qualified _ name)) obj) arg))
+        | Just (AfterFunction, label) <- M.lookup name dropped = App (App outer (Accessor label obj)) arg
       field e = e
       (rename, _, _) = everywhereOnValues id renameVar id
       renameVar (Var pos (Qualified q name)) | Just new <- M.lookup name mapping =
@@ -203,7 +209,7 @@ restoreCallNames calls = onErrorMessages $ \(ErrorMessage hints err) ->
   recover (Var _ (Qualified _ name)) | Just c <- M.lookup name byName =
     case c.target of
       Package alias _ -> NpmCall c.site (NpmAlias alias) c.member []
-      Method receiver -> NpmCall c.site (NpmReceiver receiver) c.member []
+      Method receiver _ -> NpmCall c.site (NpmReceiver receiver) c.member []
   -- The receiver is the first argument of the lowered call.
   recover (App call@(NpmCall _ (NpmReceiver receiver) _ []) (Var _ (Qualified _ obj))) | receiver == obj = call
   recover (App (NpmCall pos target name args) arg) = NpmCall pos target name (args ++ [arg])
@@ -251,7 +257,7 @@ specializeCalls env resolve calls bound (Module ss comments mn decls exps) check
   where
   query found c = case (c.target, M.lookup c.binding found) of
     (Package _ specifier, Just args) -> pure (c.site, Export specifier, c.member, args)
-    (Method _, Just (receiver : args)) -> pure (c.site, Receiver receiver, c.member, args)
+    (Method _ _, Just (receiver : args)) -> pure (c.site, Receiver receiver, c.member, args)
     _ -> throwError $ errorMessage' c.site $ NpmImportError "Could not recover the npm call arguments."
 
   numbers = M.fromList [(c.binding, (i, c.arity)) | (i, c) <- zip [0 :: Int ..] calls]
