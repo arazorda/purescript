@@ -117,7 +117,7 @@ function unsupported(type: string, position: string): string {
   return `Unsupported ${position} type '${type}': expected Int, Number, String or Boolean`
 }
 
-function validateSpecifier(specifier: string): string[] {
+export function validateSpecifier(specifier: string): string[] {
   if (specifier === "" || specifier.trim() !== specifier || /[\u0000-\u001f\u007f\\]/.test(specifier)) {
     return [`Invalid package specifier ${JSON.stringify(specifier)}`]
   }
@@ -689,7 +689,7 @@ function callProblems(call: ts.CallExpression, inference: Inference): { problems
     : { problems: [...problems, inferred.problem] }
 }
 
-const options: ts.CompilerOptions = {
+export const options: ts.CompilerOptions = {
   target: ts.ScriptTarget.ES2022,
   module: ts.ModuleKind.NodeNext,
   strict: true,

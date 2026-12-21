@@ -2,7 +2,9 @@
 // One JSON object per UTF-8 line, with a response in the same order. The
 // one-shot CLI also accepts a single (possibly multi-line) request to EOF.
 //
-// Each UTF-8 JSON request has imports, calls or both:
+// Editor requests use { directory, symbols: { specifier, prefix?, identifier?, limit? } }
+// and get { symbols: [...] } or { error: string } from the same project.
+// Each UTF-8 compiler request has imports, calls or both:
 //   { directory: string,
 //     imports?: [{ specifier, name, args: Primitive[], result: Primitive }],
 //     calls?: [{ specifier, name, args: Arg[] }],
@@ -36,6 +38,7 @@
 import { resolve } from "node:path"
 import { createInterface } from "node:readline"
 import { NpmProject } from "./project.ts"
+import { lookupSymbols, maximumLimit, type SymbolQuery } from "./symbols.ts"
 import { text } from "node:stream/consumers"
 import { checkBatch, type Arg, type BatchRequest, type CallRequest, type Callback, type ImportRequest } from "./checker.ts"
 
@@ -123,7 +126,28 @@ function list<T>(value: unknown, path: string, item: (entry: Record<string, unkn
   })
 }
 
-export function parseRequest(input: string): BatchRequest & { directory: string } {
+function parseSymbols(value: unknown): SymbolQuery {
+  if (!isObject(value)) fail("symbols", "an object")
+  const specifier = string(value.specifier, "symbols.specifier")
+  if (!specifier) fail("symbols.specifier", "a non-empty string")
+  const query: SymbolQuery = { specifier }
+  if (value.prefix !== undefined) query.prefix = string(value.prefix, "symbols.prefix")
+  if (value.identifier !== undefined) {
+    if (query.prefix !== undefined) fail("symbols", "only one of prefix or identifier")
+    query.identifier = string(value.identifier, "symbols.identifier")
+  }
+  if (value.limit !== undefined) {
+    if (typeof value.limit !== "number" || !Number.isInteger(value.limit) || value.limit < 1 || value.limit > maximumLimit) {
+      fail("symbols.limit", "an integer between 1 and " + maximumLimit)
+    }
+    query.limit = value.limit
+  }
+  return query
+}
+
+type Request = { directory: string } & (BatchRequest | { symbols: SymbolQuery })
+
+export function parseRequest(input: string): Request {
   let request: unknown
   try {
     request = JSON.parse(input)
@@ -133,6 +157,10 @@ export function parseRequest(input: string): BatchRequest & { directory: string 
   if (!isObject(request)) fail("the request", "an object")
   const directory = string(request.directory, "directory")
   if (!directory) fail("directory", "a non-empty path")
+  if (request.symbols !== undefined) {
+    if ("calls" in request || "imports" in request || "references" in request) fail("symbols", "a separate request")
+    return { directory: resolve(directory), symbols: parseSymbols(request.symbols) }
+  }
   if (request.imports === undefined && request.calls === undefined) fail("imports or calls", "present")
   if (request.references !== undefined && typeof request.references !== "boolean") fail("references", "a boolean")
   const references = request.references === true
@@ -161,7 +189,10 @@ export function parseRequest(input: string): BatchRequest & { directory: string 
 
 function respond(input: string, project: NpmProject) {
   const { directory, ...request } = parseRequest(input)
-  process.stdout.write(JSON.stringify(checkBatch(directory, request, project)) + "\n")
+  const response = "symbols" in request
+    ? lookupSymbols(project, directory, request.symbols)
+    : checkBatch(directory, request, project)
+  process.stdout.write(JSON.stringify(response) + "\n")
 }
 
 try {

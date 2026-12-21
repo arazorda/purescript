@@ -219,3 +219,38 @@ test("the compiler session rechecks declarations, recovers from contract errors 
   child.stdin.end()
   assert.equal((await exit)[0], 0, stderr)
 })
+
+test("compiler and editor requests share one project and recover from missing packages", t => {
+  const { output: directory } = project(t)
+  const input = [
+    { symbols: { specifier: "missing-package", prefix: "g" } },
+    { symbols: { specifier: "greeter", prefix: "g", limit: 1 } },
+    { calls: [{ specifier: "greeter", name: "greet", args: ["String", "Int"] }], references: true },
+    { symbols: { specifier: "greeter", identifier: "greet" } },
+  ].map(request => JSON.stringify({ directory, ...request })).join("\n") + "\n"
+  const child = spawnSync(process.execPath, [worker, "--stdio"], { input, encoding: "utf8", timeout: 30000 })
+  assert.equal(child.status, 0, child.stderr)
+  const [missing, completion, compiled, exact] = child.stdout.trim().split("\n").map(line => JSON.parse(line))
+  assert.match(missing.error, /missing-package/)
+  assert.equal(completion.symbols.length, 1)
+  assert.equal(completion.symbols[0].name, "greet")
+  assert.match(completion.symbols[0].type, /times: number/)
+  assert.deepEqual(compiled.results, ["String"])
+  assert.deepEqual(exact, completion)
+})
+
+test("the worker rejects ambiguous or malformed symbol queries", () => {
+  const specifier = "greeter"
+  for (const request of [
+    { symbols: {} },
+    { symbols: { specifier, prefix: 1 } },
+    { symbols: { specifier, limit: 501 } },
+    { symbols: { specifier, identifier: "greet", prefix: "g" } },
+    { symbols: { specifier }, calls: [] },
+  ]) {
+    const child = run(JSON.stringify({ directory: tmpdir(), ...request }))
+    assert.equal(child.status, 2)
+    assert.equal(child.stdout, "")
+    assert.match(child.stderr, /Malformed request:.*symbols/)
+  }
+})
