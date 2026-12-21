@@ -19,6 +19,7 @@ import Control.Monad.Base (MonadBase(liftBase))
 import Control.Monad.Error.Class (MonadError(..))
 import Control.Monad.IO.Class (MonadIO(..))
 import Control.Monad.Supply (evalSupplyT, runSupply, runSupplyT)
+import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.Control (MonadBaseControl(..))
 import Control.Monad.Trans.State (runStateT)
 import Control.Monad.Writer.Class (MonadWriter(..), censor)
@@ -32,12 +33,12 @@ import Data.Map qualified as M
 import Data.Set qualified as S
 import Data.Text qualified as T
 import Debug.Trace (traceMarkerIO)
-import Language.PureScript.AST (ErrorMessageHint(..), Module(..), SourceSpan(..), getModuleName, getModuleSourceSpan, importPrim)
+import Language.PureScript.AST (Declaration(ExternDeclaration, NpmImportDeclaration), ErrorMessageHint(..), Module(..), SourceSpan(..), getModuleName, getModuleSourceSpan, importPrim)
 import Language.PureScript.Crash (internalError)
 import Language.PureScript.CST qualified as CST
 import Language.PureScript.Docs.Convert qualified as Docs
 import Language.PureScript.Environment (initEnvironment)
-import Language.PureScript.Errors (MultipleErrors, SimpleErrorMessage(..), addHint, defaultPPEOptions, errorMessage', errorMessage'', prettyPrintMultipleErrors)
+import Language.PureScript.Errors (MultipleErrors, SimpleErrorMessage(..), addHint, defaultPPEOptions, errorMessage', errorMessage'', prettyPrintMultipleErrors, rethrow)
 import Language.PureScript.Externs (ExternsFile, applyExternsFileToEnvironment, moduleToExternsFile)
 import Language.PureScript.Linter (Name(..), lint, lintImports)
 import Language.PureScript.ModuleDependencies (DependencyDepth(..), moduleSignature, sortModules)
@@ -45,11 +46,12 @@ import Language.PureScript.Names (ModuleName, isBuiltinModuleName, runModuleName
 import Language.PureScript.Renamer (renameInModule)
 import Language.PureScript.Sugar (Env, collapseBindingGroups, createBindingGroups, desugar, desugarCaseGuards, externsEnv, primEnv)
 import Language.PureScript.TypeChecker (CheckState(..), emptyCheckState, typeCheckModule)
-import Language.PureScript.Make.BuildPlan (BuildJobResult(..), BuildPlan(..), getResult)
+import Language.PureScript.Make.BuildPlan (BuildJobResult(..), BuildPlan(..), CachePolicy(..), getResult)
 import Language.PureScript.Make.BuildPlan qualified as BuildPlan
 import Language.PureScript.Make.Cache qualified as Cache
 import Language.PureScript.Make.Actions as Actions
 import Language.PureScript.Make.Monad as Monad
+import Language.PureScript.Make.NpmCalls (Adapters(..), lowerCalls, privateCalls, restoreCallNames, specializeCalls)
 import Language.PureScript.CoreFn qualified as CF
 import System.Directory (doesFileExist)
 import System.FilePath (replaceExtension)
@@ -89,21 +91,32 @@ rebuildModuleWithIndex
   -> m ExternsFile
 rebuildModuleWithIndex MakeActions{..} exEnv externs m@(Module _ _ moduleName _ _) moduleIndex = do
   progress $ CompilingModule moduleName moduleIndex
+  (lowered, calls) <- lowerCalls m
   let env = foldl' (flip applyExternsFileToEnvironment) initEnvironment externs
-      withPrim = importPrim m
+      withPrim = importPrim lowered
   lint withPrim
 
-  ((Module ss coms _ elaborated exps, env'), nextVar) <- runSupplyT 0 $ do
-    (desugared, (exEnv', usedImports)) <- runStateT (desugar externs withPrim) (exEnv, mempty)
+  ((Module ss coms _ elaborated exps, env', adapters), nextVar) <- runSupplyT 0 $ do
+    (raw, (exEnv', usedImports)) <- runStateT (desugar externs withPrim) (exEnv, mempty)
     let modulesExports = (\(_, _, exports) -> exports) <$> exEnv'
-    (checked, CheckState{..}) <- runStateT (typeCheckModule modulesExports desugared) $ emptyCheckState env
+        desugared = privateCalls calls raw
+        check modl = rethrow (restoreCallNames calls) $
+          runStateT (typeCheckModule modulesExports modl) (emptyCheckState env)
+    -- Resolve overloads from the arguments alone. The probe uses unrelated
+    -- type variables for each argument and result. Never export that state.
+    (resolved, adapters, supportImports) <- if null calls
+      then pure (desugared, Adapters S.empty T.empty, M.empty)
+      else do
+        (probe, _) <- censor (const mempty) (check desugared)
+        lift $ specializeCalls env (inferNpmCalls moduleName) calls desugared probe
+    (checked, CheckState{..}) <- check resolved
     let usedImports' = foldl' (flip $ \(fromModuleName, newtypeCtorName) ->
-          M.alter (Just . (fmap DctorName newtypeCtorName :) . fold) fromModuleName) usedImports checkConstructorImportsForCoercible
+          M.alter (Just . (fmap DctorName newtypeCtorName :) . fold) fromModuleName) (M.unionWith (<>) usedImports supportImports) checkConstructorImportsForCoercible
     -- Imports cannot be linted before type checking because we need to
     -- known which newtype constructors are used to solve Coercible
     -- constraints in order to not report them as unused.
     censor (addHint (ErrorInModule moduleName)) $ lintImports checked exEnv' usedImports'
-    return (checked, checkEnv)
+    return (checked, checkEnv, adapters)
 
   -- desugar case declarations *after* type- and exhaustiveness checking
   -- since pattern guards introduces cases which the exhaustiveness checker
@@ -117,7 +130,7 @@ rebuildModuleWithIndex MakeActions{..} exEnv externs m@(Module _ _ moduleName _ 
       (optimized, nextVar'') = runSupply nextVar' $ CF.optimizeCoreFn corefn
       (renamedIdents, renamed) = renameInModule optimized
       exts = moduleToExternsFile mod' env' renamedIdents
-  ffiCodegen renamed
+  ffiCodegen adapters elaborated renamed
 
   -- It may seem more obvious to write `docs <- Docs.convertModule m env' here,
   -- but I have not done so for two reasons:
@@ -126,7 +139,10 @@ rebuildModuleWithIndex MakeActions{..} exEnv externs m@(Module _ _ moduleName _ 
   -- a bug in the compiler, which should be reported as such.
   -- 2. We do not want to perform any extra work generating docs unless the
   -- user has asked for docs to be generated.
-  let docs = case Docs.convertModule externs exEnv env' m of
+  let docsInput = case lowered of
+        Module pos cs mn ds Nothing | not (null calls) -> Module pos cs mn ds exps
+        _ -> lowered
+      docs = case Docs.convertModule externs exEnv env' docsInput of
                Left errs -> internalError $
                  "Failed to produce docs for " ++ T.unpack (runModuleName moduleName)
                  ++ "; details:\n" ++ prettyPrintMultipleErrors defaultPPEOptions errs
@@ -176,20 +192,18 @@ make ma@MakeActions{..} ms = do
       `onException` BuildPlan.markComplete buildPlan moduleName (BuildJobFailed mempty)
 
   -- Wait for all threads to complete, and collect results (and errors).
-  (failures, successes) <-
-    let
-      splitResults = \case
-        BuildJobSucceeded _ exts ->
-          Right exts
-        BuildJobFailed errs ->
-          Left errs
-        BuildJobSkipped ->
-          Left mempty
-    in
-      M.mapEither splitResults <$> BuildPlan.collectResults buildPlan
+  results <- BuildPlan.collectResults buildPlan
+  let splitResults = \case
+        BuildJobSucceeded _ _ exts -> Right exts
+        BuildJobFailed errs -> Left errs
+        BuildJobSkipped -> Left mempty
+      (failures, successes) = M.mapEither splitResults results
 
-  -- Write the updated build cache database to disk
-  writeCacheDb $ Cache.removeModules (M.keysSet failures) newCacheDb
+  -- A changed .d.ts or worker must invalidate a previous success even if
+  -- none of the PureScript or companion JS inputs changed.
+  let reusable (BuildJobSucceeded CacheInputs _ _) = True
+      reusable _ = False
+  writeCacheDb $ Cache.removeModules (M.keysSet (M.filter (not . reusable) results)) newCacheDb
 
   writePackageJson
 
@@ -239,6 +253,10 @@ make ma@MakeActions{..} ms = do
   inOrderOf :: (Ord a) => [a] -> [a] -> [a]
   inOrderOf xs ys = let s = S.fromList xs in filter (`S.member` s) ys
 
+  isNpmImport (ExternDeclaration _ _ _ (Just _)) = True
+  isNpmImport NpmImportDeclaration{} = True
+  isNpmImport _ = False
+
   buildModule :: QSem -> BuildPlan -> ModuleName -> Int -> FilePath -> [CST.ParserWarning] -> Either (NEL.NonEmpty CST.ParserError) Module -> [ModuleName] -> m ()
   buildModule lock buildPlan moduleName cnt fp pwarnings mres deps = do
     result <- flip catchError (return . BuildJobFailed) $ do
@@ -277,7 +295,9 @@ make ma@MakeActions{..} ms = do
               rebuildModuleWithIndex ma env externs m (Just (idx, cnt))
             liftBase $ traceMarkerIO $ T.unpack (runModuleName moduleName) <> " end"
             return extsAndWarnings
-          return $ BuildJobSucceeded (pwarnings' <> warnings) exts
+          let Module _ _ _ decls _ = m
+              policy = if any isNpmImport decls then RecheckNpm else CacheInputs
+          return $ BuildJobSucceeded policy (pwarnings' <> warnings) exts
         Nothing -> return BuildJobSkipped
 
     BuildPlan.markComplete buildPlan moduleName result

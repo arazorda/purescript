@@ -175,7 +175,7 @@ data Module a = Module
   , modNamespace :: Name N.ModuleName
   , modExports :: Maybe (DelimitedNonEmpty (Export a))
   , modWhere :: SourceToken
-  , modImports :: [ImportDecl a]
+  , modImports :: [ModuleImport a]
   , modDecls :: [Declaration a]
   , modTrailingComments :: [Comment LineFeed]
   } deriving (Show, Eq, Ord, Functor, Foldable, Traversable, Generic)
@@ -227,6 +227,25 @@ data InstanceBinding a
   = InstanceBindingSignature a (Labeled (Name Ident) (Type a))
   | InstanceBindingName a (ValueBindingFields a)
   deriving (Show, Eq, Ord, Functor, Foldable, Traversable, Generic)
+
+-- | An entry of the module's import section: an ordinary module import or an
+-- npm package import.
+data ModuleImport a
+  = ModuleImportDecl (ImportDecl a)
+  | ModuleImportNpm (NpmImportDecl a)
+  deriving (Show, Eq, Ord, Functor, Foldable, Traversable, Generic)
+
+-- | @import npm "specifier" as Alias@. @npm@ is contextual: it remains an
+-- ordinary identifier everywhere else.
+data NpmImportDecl a = NpmImportDecl
+  { npmImpAnn :: a
+  , npmImpKeyword :: SourceToken
+  , npmImpNpm :: SourceToken
+  , npmImpSpecifierTok :: SourceToken
+  , npmImpSpecifier :: PSString
+  , npmImpAs :: SourceToken
+  , npmImpAlias :: Name N.ModuleName
+  } deriving (Show, Eq, Ord, Functor, Foldable, Traversable, Generic)
 
 data ImportDecl a = ImportDecl
   { impAnn :: a
@@ -319,9 +338,20 @@ data PatternGuard a = PatternGuard
 
 data Foreign a
   = ForeignValue (Labeled (Name Ident) (Type a))
+  -- | @foreign import name from "specifier" :: type@
+  | ForeignNpmValue (Labeled NpmImport (Type a))
   | ForeignData SourceToken (Labeled (Name (N.ProperName 'N.TypeName)) (Type a))
   | ForeignKind SourceToken (Name (N.ProperName 'N.TypeName))
   deriving (Show, Eq, Ord, Functor, Foldable, Traversable, Generic)
+
+-- | The @name from "specifier"@ part of an npm foreign import. @from@ is
+-- contextual: it remains an ordinary identifier everywhere else.
+data NpmImport = NpmImport
+  { npmName :: Name Ident
+  , npmFrom :: SourceToken
+  , npmSpecifierTok :: SourceToken
+  , npmSpecifier :: PSString
+  } deriving (Show, Eq, Ord, Generic)
 
 data Role = Role
   { roleTok :: SourceToken
@@ -348,6 +378,10 @@ data Expr a
   | ExprRecordAccessor a (RecordAccessor a)
   | ExprRecordUpdate a (Expr a) (DelimitedNonEmpty (RecordUpdate a))
   | ExprApp a (Expr a) (Expr a)
+  -- | A call with zero or at least two arguments, such as @Alias.member()@ or
+  -- @Alias.member(a, b)@. A single argument @f(a)@ is an 'ExprApp' of
+  -- 'ExprParens' instead.
+  | ExprCall a (Expr a) (Delimited (Expr a))
   | ExprVisibleTypeApp a (Expr a) SourceToken (Type a)
   | ExprLambda a (Lambda a)
   | ExprIf a (IfThenElse a)

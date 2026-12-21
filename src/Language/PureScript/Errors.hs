@@ -73,6 +73,7 @@ data SimpleErrorMessage
   | DeprecatedFFICommonJSModule ModuleName FilePath
   | UnsupportedFFICommonJSExports ModuleName [Text]
   | UnsupportedFFICommonJSImports ModuleName [Text]
+  | NpmImportError Text
   | FileIOError Text Text -- ^ A description of what we were trying to do, and the error which occurred
   | InfiniteType SourceType
   | InfiniteKind SourceType
@@ -252,6 +253,7 @@ errorCode em = case unwrapErrorMessage em of
   DeprecatedFFICommonJSModule {} -> "DeprecatedFFICommonJSModule"
   UnsupportedFFICommonJSExports {} -> "UnsupportedFFICommonJSExports"
   UnsupportedFFICommonJSImports {} -> "UnsupportedFFICommonJSImports"
+  NpmImportError {} -> "NpmImportError"
   FileIOError{} -> "FileIOError"
   InfiniteType{} -> "InfiniteType"
   InfiniteKind{} -> "InfiniteKind"
@@ -739,6 +741,10 @@ prettyPrintSingleError (PPEOptions codeColor full level showDocs relPath fileCon
     renderSimpleErrorMessage (UnsupportedFFICommonJSImports mn mids) =
       paras [ line $ "The following CommonJS imports are not supported in the ES foreign module for module " <> markCode (runModuleName mn) <> ": "
             , indent . paras $ map line mids
+            ]
+    renderSimpleErrorMessage (NpmImportError msg) =
+      paras [ line "Unable to verify an npm foreign import:"
+            , indent . paras $ map line (T.lines msg)
             ]
     renderSimpleErrorMessage InvalidDoBind =
       line "The last statement in a 'do' block must be an expression, but this block ends with a binder."

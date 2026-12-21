@@ -122,7 +122,7 @@ moduleRange :: Module a -> TokenRange
 moduleRange Module { modKeyword, modWhere, modImports, modDecls } =
   case (modImports, modDecls) of
     ([], []) -> (modKeyword, modWhere)
-    (is, []) -> (modKeyword, snd . importDeclRange $ last is)
+    (is, []) -> (modKeyword, snd . moduleImportRange $ last is)
     (_,  ds) -> (modKeyword, snd . declRange $ last ds)
 
 exportRange :: Export a -> TokenRange
@@ -135,6 +135,15 @@ exportRange = \case
   ExportTypeOp _ a b -> (a, nameTok b)
   ExportClass _ a b -> (a, nameTok b)
   ExportModule _ a b -> (a, nameTok b)
+
+moduleImportRange :: ModuleImport a -> TokenRange
+moduleImportRange = \case
+  ModuleImportDecl a -> importDeclRange a
+  ModuleImportNpm a -> npmImportDeclRange a
+
+npmImportDeclRange :: NpmImportDecl a -> TokenRange
+npmImportDeclRange NpmImportDecl { npmImpKeyword, npmImpAlias } =
+  (npmImpKeyword, nameTok npmImpAlias)
 
 importDeclRange :: ImportDecl a -> TokenRange
 importDeclRange ImportDecl { impKeyword, impModule, impNames, impQual }
@@ -226,6 +235,7 @@ instanceBindingRange = \case
 foreignRange :: Foreign a -> TokenRange
 foreignRange = \case
   ForeignValue (Labeled a _ b) -> (nameTok a, snd $ typeRange b)
+  ForeignNpmValue (Labeled a _ b) -> (nameTok $ npmName a, snd $ typeRange b)
   ForeignData a (Labeled _ _ b) -> (a, snd $ typeRange b)
   ForeignKind a b -> (a, nameTok b)
 
@@ -299,6 +309,7 @@ exprRange = \case
   ExprRecordAccessor _ (RecordAccessor a _ b) -> (fst $ exprRange a, lblTok $ sepLast b)
   ExprRecordUpdate _ a b -> (fst $ exprRange a, snd $ wrappedRange b)
   ExprApp _ a b -> (fst $ exprRange a, snd $ exprRange b)
+  ExprCall _ a b -> (fst $ exprRange a, snd $ wrappedRange b)
   ExprVisibleTypeApp _ a _ b -> (fst $ exprRange a, snd $ typeRange b)
   ExprLambda _ (Lambda a _ _ b) -> (a, snd $ exprRange b)
   ExprIf _ (IfThenElse a _ _ _ _ b) -> (a, snd $ exprRange b)

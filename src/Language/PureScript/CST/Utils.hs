@@ -14,11 +14,11 @@ import Data.Text (Text)
 import Data.Text qualified as Text
 import Language.PureScript.CST.Errors (ParserErrorType(..))
 import Language.PureScript.CST.Monad (Parser, addFailure, parseFail, pushBack)
-import Language.PureScript.CST.Positions (TokenRange, binderRange, importDeclRange, recordUpdateRange, typeRange)
+import Language.PureScript.CST.Positions (TokenRange, binderRange, moduleImportRange, recordUpdateRange, typeRange)
 import Language.PureScript.CST.Traversals.Type (everythingOnTypes)
 import Language.PureScript.CST.Types
 import Language.PureScript.Names qualified as N
-import Language.PureScript.PSString (PSString, mkString)
+import Language.PureScript.PSString (PSString, decodeString, mkString)
 
 -- |
 -- A newtype for a qualified proper name whose ProperNameType has not yet been determined.
@@ -215,6 +215,45 @@ toConstraint = convertParens
       addFailure [tok1, tok2] ErrTypeInConstraint
       pure $ Constraint mempty (QualifiedName tok1 Nothing (N.ProperName "<unexpected")) []
 
+-- | Builds @import npm "specifier" as Alias@, reporting a specifier that is
+-- empty or cannot be decoded as Unicode text.
+toNpmImportDecl :: SourceToken -> SourceToken -> (SourceToken, PSString) -> SourceToken -> Name N.ModuleName -> Parser (NpmImportDecl ())
+toNpmImportDecl importTok npmTok (specTok, spec) asTok alias = do
+  checkNpmSpecifier specTok spec
+  pure $ NpmImportDecl () importTok npmTok specTok spec asTok alias
+
+-- | Builds a call with zero or at least two arguments. Only a qualified
+-- member, such as @Alias.member@, can be called this way.
+toExprCall :: Expr () -> Delimited (Expr ()) -> Parser (Expr ())
+toExprCall callee args = do
+  case callee of
+    ExprIdent _ (QualifiedName _ (Just _) _) -> pure ()
+    _ -> addFailure [wrpOpen args] ErrUnqualifiedCall
+  pure $ ExprCall () callee args
+
+-- | Applies a function to an argument whose left spine of applications was
+-- built by a suffix rule (record application or a parenthesized argument),
+-- re-associating the result to the left as an ordinary application.
+appLeft :: Expr () -> Expr () -> Expr ()
+appLeft fn = \case
+  ExprApp _ lhs rhs -> ExprApp () (appLeft fn lhs) rhs
+  arg -> ExprApp () fn arg
+
+consSeparated :: a -> (SourceToken, Separated a) -> Separated a
+consSeparated x (tok, Separated h t) = Separated x ((tok, h) : t)
+
+checkNpmSpecifier :: SourceToken -> PSString -> Parser ()
+checkNpmSpecifier specTok spec =
+  unless (maybe False (not . Text.null) $ decodeString spec) $
+    addFailure [specTok] ErrNpmImportSpecifier
+
+-- | Builds the @name from "specifier"@ part of an npm foreign import, reporting
+-- a specifier that is empty or cannot be decoded as Unicode text.
+toNpmImport :: Name Ident -> SourceToken -> (SourceToken, PSString) -> Parser NpmImport
+toNpmImport name fromTok (specTok, spec) = do
+  checkNpmSpecifier specTok spec
+  pure $ NpmImport name fromTok specTok spec
+
 isConstrained :: Type a -> Bool
 isConstrained = everythingOnTypes (||) $ \case
   TypeConstrained{} -> True
@@ -266,11 +305,11 @@ checkFundeps (ClassHead _ _ _ vars (Just (_, fundeps))) = do
       for_ bs check
 
 data TmpModuleDecl a
-  = TmpImport (ImportDecl a)
+  = TmpImport (ModuleImport a)
   | TmpChain (Separated (Declaration a))
   deriving (Show)
 
-toModuleDecls :: Monoid a => [TmpModuleDecl a] -> Parser ([ImportDecl a], [Declaration a])
+toModuleDecls :: Monoid a => [TmpModuleDecl a] -> Parser ([ModuleImport a], [Declaration a])
 toModuleDecls = goImport []
   where
   goImport acc (TmpImport x : xs) = goImport (x : acc) xs
@@ -285,7 +324,7 @@ toModuleDecls = goImport []
     for_ t $ \(tok, _) -> addFailure [tok] ErrElseInDecl
     goDecl acc xs
   goDecl acc (TmpImport imp : xs) = do
-    unexpectedToks importDeclRange (const ()) ErrImportInDecl imp
+    unexpectedToks moduleImportRange (const ()) ErrImportInDecl imp
     goDecl acc xs
 
   goChain _ ann acc [] = pure (ann, reverse acc)

@@ -1,0 +1,7 @@
+package:
+  name: npm-interop-example
+  dependencies:
+    - effect
+workspace:
+  packageSet:
+    registry: 81.6.0

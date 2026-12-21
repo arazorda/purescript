@@ -82,7 +82,13 @@ parseModuleHeader src = do
   CST.PartialResult md _ <- CST.parseModule $ CST.lenient $ CST.lexModule src
   let
     mn = CST.nameValue $ CST.modNamespace md
-    decls = flip fmap (CST.modImports md) $ \decl -> do
+    -- Only the ordinary imports before the first npm import are managed here;
+    -- npm imports and anything after them are kept verbatim.
+    ordinaryImport = \case
+      CST.ModuleImportDecl decl -> Just decl
+      CST.ModuleImportNpm _ -> Nothing
+    leadingImports = catMaybes . takeWhile isJust $ ordinaryImport <$> CST.modImports md
+    decls = flip fmap leadingImports $ \decl -> do
       let ((ss, _), mn', it, qual) = CST.convertImportDecl "<purs-ide>" decl
       (ss, Import mn' it qual)
   case (head decls, lastMay decls) of

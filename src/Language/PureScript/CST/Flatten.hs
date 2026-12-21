@@ -12,7 +12,7 @@ flattenModule m@(Module _ a b c d e f g) =
   flattenName b <>
   foldMap (flattenWrapped (flattenSeparated flattenExport)) c <>
   pure d <>
-  foldMap flattenImportDecl e <>
+  foldMap flattenModuleImport e <>
   foldMap flattenDeclaration f <>
   pure (SourceToken (TokenAnn eofRange g []) TokEof)
   where
@@ -151,6 +151,7 @@ flattenExpr = \case
   ExprRecordAccessor _ a -> flattenRecordAccessor a
   ExprRecordUpdate _ a b -> flattenExpr a <> flattenWrapped (flattenSeparated flattenRecordUpdate) b
   ExprApp _ a b -> flattenExpr a <> flattenExpr b
+  ExprCall _ a b -> flattenExpr a <> flattenWrapped (foldMap (flattenSeparated flattenExpr)) b
   ExprVisibleTypeApp  _ a b c -> flattenExpr a <> pure b <> flattenType c
   ExprLambda _ a -> flattenLambda a
   ExprIf _ a -> flattenIfThenElse a
@@ -197,8 +198,12 @@ flattenFixityOp = \case
 flattenForeign :: Foreign a -> DList SourceToken
 flattenForeign = \case
   ForeignValue a -> flattenLabeled flattenName flattenType a
+  ForeignNpmValue a -> flattenLabeled flattenNpmImport flattenType a
   ForeignData a b -> pure a <> flattenLabeled flattenName flattenType b
   ForeignKind a b -> pure a <> flattenName b
+
+flattenNpmImport :: NpmImport -> DList SourceToken
+flattenNpmImport (NpmImport a b c _) = flattenName a <> pure b <> pure c
 
 flattenRole :: Role -> DList SourceToken
 flattenRole = pure . roleTok
@@ -255,6 +260,15 @@ flattenDataMembers :: DataMembers a -> DList SourceToken
 flattenDataMembers = \case
   DataAll _ t -> pure t
   DataEnumerated _ ns -> flattenWrapped (foldMap (flattenSeparated flattenName)) ns
+
+flattenModuleImport :: ModuleImport a -> DList SourceToken
+flattenModuleImport = \case
+  ModuleImportDecl a -> flattenImportDecl a
+  ModuleImportNpm a -> flattenNpmImportDecl a
+
+flattenNpmImportDecl :: NpmImportDecl a -> DList SourceToken
+flattenNpmImportDecl (NpmImportDecl _ a b c _ d e) =
+  pure a <> pure b <> pure c <> pure d <> flattenName e
 
 flattenImportDecl :: ImportDecl a -> DList SourceToken
 flattenImportDecl (ImportDecl _ a b c d) =

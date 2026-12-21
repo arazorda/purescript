@@ -33,7 +33,7 @@ import Language.PureScript.Crash (internalError)
 import Language.PureScript.Environment qualified as Env
 import Language.PureScript.Label qualified as L
 import Language.PureScript.Names qualified as N
-import Language.PureScript.PSString (mkString, prettyPrintStringJS)
+import Language.PureScript.PSString (decodeStringWithReplacement, mkString, prettyPrintStringJS)
 import Language.PureScript.Types qualified as T
 import Language.PureScript.CST.Positions
 import Language.PureScript.CST.Print (printToken)
@@ -342,6 +342,17 @@ convertExpr fileName = go
     expr@(ExprApp _ a b) -> do
       let ann = uncurry (sourceAnn fileName) $ exprRange expr
       positioned ann $ AST.App (go a) (go b)
+    expr@(ExprCall _ a (Wrapped _ bs _)) -> do
+      let
+        ann = uncurry (sourceAnn fileName) $ exprRange expr
+        args = case bs of
+          Just (Separated x xs) -> go x : (go . snd <$> xs)
+          Nothing -> []
+      positioned ann $ case a of
+        ExprIdent _ (QualifiedName _ (Just alias) member) ->
+          AST.NpmCall (fst ann) alias (ident member) args
+        -- The parser rejects other callees; keep a well-formed AST regardless.
+        _ -> foldl' AST.App (go a) args
     expr@(ExprVisibleTypeApp _ a _ b) -> do
       let ann = uncurry (sourceAnn fileName) $ exprRange expr
       positioned ann $ AST.VisibleTypeApp (go a) (convertVtaType fileName b)
@@ -538,7 +549,10 @@ convertDeclaration fileName decl = case decl of
   DeclForeign _ _ _ frn ->
     pure $ case frn of
       ForeignValue (Labeled a _ b) ->
-        AST.ExternDeclaration ann (ident $ nameValue a) $ convertType fileName b
+        AST.ExternDeclaration ann (ident $ nameValue a) (convertType fileName b) Nothing
+      ForeignNpmValue (Labeled a _ b) ->
+        AST.ExternDeclaration ann (ident . nameValue $ npmName a) (convertType fileName b)
+          (Just . Text.pack . decodeStringWithReplacement $ npmSpecifier a)
       ForeignData _ (Labeled a _ b) ->
         AST.ExternDataDeclaration ann (nameValue a) $ convertType fileName b
       ForeignKind _ a ->
@@ -714,12 +728,23 @@ convertModule :: String -> Module a -> AST.Module
 convertModule fileName module'@(Module _ _ modName exps _ imps decls _) = do
   let
     ann = uncurry (sourceAnnCommented fileName) $ moduleRange module'
-    imps' = importCtr. convertImportDecl fileName <$> imps
+    imps' = convertModuleImport fileName <$> imps
     decls' = convertDeclaration fileName =<< decls
     exps' = map (convertExport fileName) . toList . wrpValue <$> exps
   uncurry AST.Module ann (nameValue modName) (imps' <> decls') exps'
-  where
-  importCtr (a, b, c, d) = AST.ImportDeclaration a b c d
+
+convertModuleImport :: String -> ModuleImport a -> AST.Declaration
+convertModuleImport fileName = \case
+  ModuleImportDecl decl -> do
+    let (a, b, c, d) = convertImportDecl fileName decl
+    AST.ImportDeclaration a b c d
+  ModuleImportNpm decl ->
+    convertNpmImportDecl fileName decl
+
+convertNpmImportDecl :: String -> NpmImportDecl a -> AST.Declaration
+convertNpmImportDecl fileName decl@(NpmImportDecl { npmImpSpecifier, npmImpAlias }) = do
+  let ann = uncurry (sourceAnnCommented fileName) $ npmImportDeclRange decl
+  AST.NpmImportDeclaration ann (Text.pack (decodeStringWithReplacement npmImpSpecifier)) (nameValue npmImpAlias)
 
 ctrFields :: [N.Ident]
 ctrFields = [N.Ident ("value" <> Text.pack (show (n :: Integer))) | n <- [0..]]

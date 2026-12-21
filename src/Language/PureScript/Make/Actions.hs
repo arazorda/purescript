@@ -34,7 +34,7 @@ import Data.Text.Encoding qualified as TE
 import Data.Time.Clock (UTCTime)
 import Data.Version (showVersion)
 import Language.JavaScript.Parser qualified as JS
-import Language.PureScript.AST (SourcePos(..))
+import Language.PureScript.AST (Declaration(ExternDeclaration), SourcePos(..), SourceSpan)
 import Language.PureScript.Bundle qualified as Bundle
 import Language.PureScript.CodeGen.JS qualified as J
 import Language.PureScript.CodeGen.JS.Printer (prettyPrintJS, prettyPrintJSWithSourceMaps)
@@ -47,6 +47,9 @@ import Language.PureScript.Docs.Types qualified as Docs
 import Language.PureScript.Errors (MultipleErrors, SimpleErrorMessage(..), errorMessage, errorMessage')
 import Language.PureScript.Externs (ExternsFile, externsFileName)
 import Language.PureScript.Make.Monad (Make, copyFile, getTimestamp, getTimestampMaybe, hashFile, makeIO, readExternsFile, readJSONFile, readTextFile, writeCborFile, writeJSONFile, writeTextFile)
+import Language.PureScript.Make.Npm (compileNpmImports, resolveNpmCalls)
+import Language.PureScript.Make.NpmCalls (Adapters(..), CallQuery)
+import Language.PureScript.Types (SourceType)
 import Language.PureScript.Make.Cache (CacheDb, ContentHash, normaliseForCache)
 import Language.PureScript.Names (Ident(..), ModuleName, runModuleName)
 import Language.PureScript.Options (CodegenTarget(..), Options(..))
@@ -114,7 +117,9 @@ data MakeActions m = MakeActions
   -- path for the file.
   , codegen :: CF.Module CF.Ann -> Docs.Module -> ExternsFile -> SupplyT m ()
   -- ^ Run the code generator for the module and write any required output files.
-  , ffiCodegen :: CF.Module CF.Ann -> m ()
+  , inferNpmCalls :: ModuleName -> [Declaration] -> [CallQuery] -> m ([SourceType], T.Text)
+  -- ^ Check direct calls in the package context of the emitted module.
+  , ffiCodegen :: Adapters -> [Declaration] -> CF.Module CF.Ann -> m ()
   -- ^ Check ffi and print it in the output directory.
   , progress :: ProgressMessage -> m ()
   -- ^ Respond to a progress update.
@@ -174,7 +179,7 @@ buildMakeActions
   -- ^ Generate a prefix comment?
   -> MakeActions Make
 buildMakeActions outputDir filePathMap foreigns usePrefix =
-    MakeActions getInputTimestampsAndHashes getOutputTimestamp readExterns codegen ffiCodegen progress readCacheDb writeCacheDb writePackageJson outputPrimDocs
+    MakeActions getInputTimestampsAndHashes getOutputTimestamp readExterns codegen inferNpmCalls ffiCodegen progress readCacheDb writeCacheDb writePackageJson outputPrimDocs
   where
 
   getInputTimestampsAndHashes
@@ -255,15 +260,8 @@ buildMakeActions outputDir filePathMap foreigns usePrefix =
           json = CFJ.moduleToJSON Paths.version m
       lift $ writeJSONFile coreFnFile json
     when (S.member JS codegenTargets) $ do
-      foreignInclude <- case mn `M.lookup` foreigns of
-        Just _
-          | not $ requiresForeign m -> do
-              return Nothing
-          | otherwise -> do
-              return $ Just "./foreign.js"
-        Nothing | requiresForeign m -> throwError . errorMessage' (CF.moduleSourceSpan m) $ MissingFFIModule mn
-                | otherwise -> return Nothing
-      rawJs <- J.moduleToJs m foreignInclude
+      -- ffiCodegen has already checked or generated the module.
+      rawJs <- J.moduleToJs m (if requiresForeign m then Just "./foreign.js" else Nothing)
       dir <- lift $ makeIO "get the current directory" getCurrentDirectory
       let sourceMaps = S.member JSSourceMap codegenTargets
           (pjs, mappings) = if sourceMaps then prettyPrintJSWithSourceMaps rawJs else (prettyPrintJS rawJs, [])
@@ -278,10 +276,38 @@ buildMakeActions outputDir filePathMap foreigns usePrefix =
     when (S.member Docs codegenTargets) $ do
       lift $ writeJSONFile (outputFilename mn "docs.json") docs
 
-  ffiCodegen :: CF.Module CF.Ann -> Make ()
-  ffiCodegen m = do
-    codegenTargets <- asks optionsCodegenTargets
-    ffiCodegen' foreigns codegenTargets (Just outputFilename) m
+  requireWorker :: SourceSpan -> Make FilePath
+  requireWorker ss = asks optionsNpmWorker >>= maybe
+    (throwError $ errorMessage' ss $ NpmImportError "Enable npm imports with --npm-worker PATH.")
+    pure
+
+  inferNpmCalls :: ModuleName -> [Declaration] -> [CallQuery] -> Make ([SourceType], T.Text)
+  inferNpmCalls _ _ [] = pure ([], T.empty)
+  inferNpmCalls mn decls queries@((ss, _, _, _) : _) = do
+    worker <- requireWorker ss
+    resolveNpmCalls worker (outputFilename mn "") decls queries
+
+  ffiCodegen :: Adapters -> [Declaration] -> CF.Module CF.Ann -> Make ()
+  ffiCodegen (Adapters directNames directJS) decls m = do
+    targets <- asks optionsCodegenTargets
+    let imports = [(ss, name) | ExternDeclaration (ss, _) name _ (Just _) <- decls]
+        mn = CF.moduleName m
+        allNpm = directNames <> S.fromList (map snd imports)
+    if S.null allNpm
+      then ffiCodegen' foreigns targets (Just outputFilename) m
+      else do
+        generated <- case imports of
+          (ss, _) : _ | S.null directNames -> do
+            worker <- requireWorker ss
+            compileNpmImports worker (outputFilename mn "") decls
+          _ -> pure directJS
+        let handwritten = filter (`S.notMember` allNpm) (CF.moduleForeign m)
+            original = m { CF.moduleForeign = handwritten }
+        -- Each source retains a private ESM scope for its imports.
+        ffiCodegen' foreigns targets (Just (\n _ -> outputFilename n "foreign.original.js")) original
+        when (S.member JS targets) $ do
+          let reexport = if null handwritten then "" else "export * from \"./foreign.original.js\";\n"
+          writeTextFile (outputFilename mn "foreign.js") (TE.encodeUtf8 (reexport <> generated))
 
   genSourceMap :: String -> String -> Int -> [SMap] -> Make ()
   genSourceMap dir mapFile extraLines mappings = do

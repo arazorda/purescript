@@ -103,6 +103,7 @@ import Language.PureScript.PSString (PSString)
   'forall'           { SourceToken _ (TokForall ASCII) }
   'forallu'          { SourceToken _ (TokForall Unicode) }
   'foreign'          { SourceToken _ (TokLowerName [] "foreign") }
+  'from'             { SourceToken _ (TokLowerName [] "from") }
   'hiding'           { SourceToken _ (TokLowerName [] "hiding") }
   'import'           { SourceToken _ (TokLowerName [] "import") }
   'if'               { SourceToken _ (TokLowerName [] "if") }
@@ -114,6 +115,7 @@ import Language.PureScript.PSString (PSString)
   'let'              { SourceToken _ (TokLowerName [] "let") }
   'module'           { SourceToken _ (TokLowerName [] "module") }
   'newtype'          { SourceToken _ (TokLowerName [] "newtype") }
+  'npm'              { SourceToken _ (TokLowerName [] "npm") }
   'nominal'          { SourceToken _ (TokLowerName [] "nominal") }
   'phantom'          { SourceToken _ (TokLowerName [] "phantom") }
   'of'               { SourceToken _ (TokLowerName [] "of") }
@@ -191,6 +193,8 @@ qualIdent :: { QualifiedName Ident }
   | QUAL_LOWER {% toQualifiedName Ident $1 }
   | 'as' {% toQualifiedName Ident $1 }
   | 'hiding' {% toQualifiedName Ident $1 }
+  | 'from' {% toQualifiedName Ident $1 }
+  | 'npm' {% toQualifiedName Ident $1 }
   | 'role' {% toQualifiedName Ident $1 }
   | 'nominal' {% toQualifiedName Ident $1 }
   | 'representational' {% toQualifiedName Ident $1 }
@@ -200,6 +204,8 @@ ident :: { Name Ident }
   : LOWER {% toName Ident $1 }
   | 'as' {% toName Ident $1 }
   | 'hiding' {% toName Ident $1 }
+  | 'from' {% toName Ident $1 }
+  | 'npm' {% toName Ident $1 }
   | 'role' {% toName Ident $1 }
   | 'nominal' {% toName Ident $1 }
   | 'representational' {% toName Ident $1 }
@@ -242,6 +248,7 @@ label :: { Label }
   | 'false' { toLabel $1 }
   | 'forall' { toLabel $1 }
   | 'foreign' { toLabel $1 }
+  | 'from' { toLabel $1 }
   | 'hiding' { toLabel $1 }
   | 'import' { toLabel $1 }
   | 'if' { toLabel $1 }
@@ -254,6 +261,7 @@ label :: { Label }
   | 'module' { toLabel $1 }
   | 'newtype' { toLabel $1 }
   | 'nominal' { toLabel $1 }
+  | 'npm' { toLabel $1 }
   | 'of' { toLabel $1 }
   | 'phantom' { toLabel $1 }
   | 'representational' { toLabel $1 }
@@ -387,12 +395,10 @@ expr3 :: { Expr () }
 expr4 :: { Expr () }
   : expr5 { $1 }
   | expr4 expr5
-      { -- Record application/updates can introduce a function application
-        -- associated to the right, so we need to correct it.
-        case $2 of
-          ExprApp _ lhs rhs ->
-            ExprApp () (ExprApp () $1 lhs) rhs
-          _ -> ExprApp () $1 $2
+      { -- Record application/updates and parenthesized arguments can introduce
+        -- a function application associated to the right, so we need to
+        -- correct it.
+        appLeft $1 $2
       }
   | expr4 '@' typeAtom { ExprVisibleTypeApp () $1 $2 $3 }
 
@@ -414,13 +420,35 @@ expr5 :: { Expr () }
       {% addWarning (let (a,b) = guardedRange $7 in [a, b]) WarnDeprecatedCaseOfOffsideSyntax *> pure (ExprCase () (CaseOf $1 $2 $3 (pure ($5, $7)))) }
 
 expr6 :: { Expr () }
-  : expr7 %shift { $1 }
-  | expr7 '{' '}' { ExprApp () $1 (ExprRecord () (Wrapped $2 Nothing $3)) }
-  | expr7 '{' sep(recordUpdateOrLabel, ',') '}'
+  : exprSuffixes(expr7) { $1 }
+
+-- An expression followed by record application, record update or a
+-- parenthesized argument list. A '(' after an expression is always shifted
+-- here so that `M.f()` and `M.f(a, b)` can be recognised. A single
+-- parenthesized argument `f (a)` is parsed as an application of the
+-- parenthesized expression, which may itself carry suffixes, so the result
+-- is the same as parsing `(a)` as the start of the next argument.
+exprSuffixes(e) :: { Expr () }
+  : e %shift { $1 }
+  | e '{' '}' { ExprApp () $1 (ExprRecord () (Wrapped $2 Nothing $3)) }
+  | e '{' sep(recordUpdateOrLabel, ',') '}'
       {% toRecordFields $3 >>= \case
           Left xs -> pure $ ExprApp () $1 (ExprRecord () (Wrapped $2 (Just xs) $4))
           Right xs -> pure $ ExprRecordUpdate () $1 (Wrapped $2 xs $4)
       }
+  | e '(' ')' {% toExprCall $1 (Wrapped $2 Nothing $3) }
+  | e '(' expr ',' sep(expr, ',') ')' {% toExprCall $1 (Wrapped $2 (Just (consSeparated $3 ($4, $5))) $6) }
+  | e parensExpr6 { appLeft $1 $2 }
+
+parensExpr6 :: { Expr () }
+  : exprSuffixes(parensExpr7) { $1 }
+
+parensExpr7 :: { Expr () }
+  : parensAtom { $1 }
+  | parensAtom '.' sep(label, '.') { ExprRecordAccessor () (RecordAccessor $1 $2 $3) }
+
+parensAtom :: { Expr () }
+  : '(' expr ')' { ExprParens () (Wrapped $1 $2 $3) }
 
 expr7 :: { Expr () }
   : exprAtom { $1 }
@@ -438,7 +466,7 @@ exprAtom :: { Expr () }
   | number { uncurry (ExprNumber ()) $1 }
   | delim('[', expr, ',', ']') { ExprArray () $1 }
   | delim('{', recordLabel, ',', '}') { ExprRecord () $1 }
-  | '(' expr ')' { ExprParens () (Wrapped $1 $2 $3) }
+  | parensAtom { $1 }
 
 recordLabel :: { RecordLabeled (Expr ()) }
   : label {% fmap RecordPun . toName Ident $ lblTok $1 }
@@ -603,22 +631,22 @@ moduleBody :: { ([Declaration ()], [Comment LineFeed]) }
   : moduleDecls '\}'
       {%^ \(SourceToken ann _) -> pure (snd $1, tokLeadingComments ann) }
 
-moduleImports :: { [ImportDecl ()] }
-  : importDecls importDecl '\}'
+moduleImports :: { [ModuleImport ()] }
+  : importDecls moduleImport '\}'
       {%^ revert $ pushBack $3 *> pure (reverse ($2 : $1)) }
   | importDecls
       {%^ revert $ pure (reverse $1) }
 
-importDecls :: { [ImportDecl ()] }
-  : importDecls importDecl '\;' { $2 : $1 }
+importDecls :: { [ModuleImport ()] }
+  : importDecls moduleImport '\;' { $2 : $1 }
   | {- empty -} { [] }
 
-moduleDecls :: { ([ImportDecl ()], [Declaration ()]) }
+moduleDecls :: { ([ModuleImport ()], [Declaration ()]) }
   : manySep(moduleDecl, '\;') {% toModuleDecls $ NE.toList $1 }
   | {- empty -} { ([], []) }
 
 moduleDecl :: { TmpModuleDecl () }
-  : importDecl { TmpImport $1 }
+  : moduleImport { TmpImport $1 }
   | sep(decl, declElse) { TmpChain $1 }
 
 declElse :: { SourceToken }
@@ -642,6 +670,10 @@ dataMembers :: { (DataMembers ()) }
  : '(..)' { DataAll () $1 }
  | '(' ')' { DataEnumerated () (Wrapped $1 Nothing $2) }
  | '(' sep(properName, ',') ')' { DataEnumerated () (Wrapped $1 (Just \$ getProperName <\$> $2) $3) }
+
+moduleImport :: { ModuleImport () }
+  : importDecl { ModuleImportDecl $1 }
+  | 'import' 'npm' string 'as' moduleName {% ModuleImportNpm <\$> toNpmImportDecl $1 $2 $3 $4 $5 }
 
 importDecl :: { ImportDecl () }
   : 'import' moduleName imports { ImportDecl () $1 $2 $3 Nothing }
@@ -678,6 +710,7 @@ decl :: { Declaration () }
   | ident manyOrEmpty(binderAtom) guardedDecl { DeclValue () (ValueBindingFields $1 $2 $3) }
   | fixity { DeclFixity () $1 }
   | 'foreign' 'import' ident '::' type {% when (isConstrained $5) (addFailure ([$1, $2, nameTok $3, $4] <> toList (flattenType $5)) ErrConstraintInForeignImportSyntax) *> pure (DeclForeign () $1 $2 (ForeignValue (Labeled $3 $4 $5))) }
+  | 'foreign' 'import' ident 'from' string '::' type {% do { npm <- toNpmImport $3 $4 $5; when (isConstrained $7) (addFailure ([$1, $2, nameTok $3, $4, fst $5, $6] <> toList (flattenType $7)) ErrConstraintInForeignImportSyntax); pure (DeclForeign () $1 $2 (ForeignNpmValue (Labeled npm $6 $7))) } }
   | 'foreign' 'import' 'data' properName '::' type { DeclForeign () $1 $2 (ForeignData $3 (Labeled (getProperName $4) $5 $6)) }
   | 'type' 'role' properName many(role) { DeclRole () $1 $2 (getProperName $3) $4 }
 

@@ -184,7 +184,7 @@ shushProgress ma =
 shushCodegen :: Monad m => P.MakeActions m -> P.MakeActions m
 shushCodegen ma =
   ma { P.codegen = \_ _ _ -> pure ()
-     , P.ffiCodegen = \_ -> pure ()
+     , P.ffiCodegen = \_ _ _ -> pure ()
      }
 
 -- | Enables foreign module check without actual codegen.
@@ -194,7 +194,7 @@ enableForeignCheck
   -> P.MakeActions P.Make
   -> P.MakeActions P.Make
 enableForeignCheck foreigns codegenTargets ma =
-  ma { P.ffiCodegen = ffiCodegen' foreigns codegenTargets Nothing
+  ma { P.ffiCodegen = \_ _ -> ffiCodegen' foreigns codegenTargets Nothing
      }
 
 -- | Returns a topologically sorted list of dependent ExternsFiles for the given

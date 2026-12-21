@@ -363,7 +363,7 @@ typeCheckAll moduleName = traverse go
           roles = nominalRolesForKind elabKind
       putEnv $ env { types = M.insert qualName (elabKind, ExternData roles) (types env) }
       return d
-  go d@(ExternDeclaration (ss, _) name ty) = do
+  go d@(ExternDeclaration (ss, _) name ty _) = do
     warnAndRethrow (addHint (ErrorInForeignImport name) . addHint (positionedError ss)) $ do
       env <- getEnv
       (elabTy, kind) <- withFreshSubstitution $ do
@@ -377,6 +377,7 @@ typeCheckAll moduleName = traverse go
     return d
   go d@FixityDeclaration{} = return d
   go d@ImportDeclaration{} = return d
+  go NpmImportDeclaration{} = internalError "npm imports should be lowered before type checking"
   go d@(TypeClassDeclaration sa@(ss, _) pn args implies deps tys) = do
     warnAndRethrow (addHint (ErrorInTypeClassDeclaration pn) . addHint (positionedError ss)) $ do
       env <- getEnv

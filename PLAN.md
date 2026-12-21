@@ -1,0 +1,138 @@
+# Native npm imports for PureScript
+
+We want to call typed npm packages from PureScript without maintaining a companion JavaScript file. A dependency upgrade that breaks a call should produce a diagnostic at the PureScript declaration or call site. Existing PureScript modules should build exactly as they do today, with no Node process required for the new checker.
+
+This is an experimental compiler branch based on `purescript/purescript` at `59d99e6c`. The first milestone adds opt-in support for the following module.
+
+```purescript
+module Example (makeId) where
+
+import Effect (Effect)
+
+foreign import nanoid from "nanoid" :: Int -> Effect String
+
+makeId :: Effect String
+makeId = nanoid 10
+```
+
+## Current status and how to run it
+
+**Milestones 1 and 2 pass locally.** The latest run passed 1,342 Haskell examples, 26 TypeScript and worker tests, and 18 native integration tests. Milestone 3 starts with opaque TypeScript references.
+
+The compiler supports [checked imports](npm-interop/native/Example.purs) and [direct calls](npm-interop/native/Direct.purs). A direct call asks TypeScript to infer its result from the arguments. It needs no companion JS file or PureScript foreign signature.
+
+```purescript
+module Direct where
+
+import Effect (Effect)
+import JS.Npm (JSUnion, Promise)
+import npm "marked" as Marked
+
+render :: String -> Effect String
+render input = Marked.parse(input, { async: false })
+
+renderAsync :: String -> Effect (Promise String)
+renderAsync input = Marked.parse(input, { async: true })
+
+renderWith :: Boolean -> String -> Effect (JSUnion String (Promise String))
+renderWith flag input = Marked.parse(input, { async: flag })
+```
+
+The result depends on the installed package declarations. With the pinned `marked` version, omitting the options also gives the union. A runtime flag can take either value, so declaring `renderWith` to return just `Effect String` is a type error.
+
+### Build and test
+
+Use Stack, Node 22.18+ with native TypeScript support, npm and Spago 1.x. Run these commands from the repository root. The first Stack build downloads GHC and builds the compiler dependencies. This checkout already has a local installation of Stack 3.11.1 and GHC 9.8.4 under the ignored `.build` directory. To reuse it, run the following in your shell.
+
+```sh
+export STACK_ROOT="$PWD/.build/stack"
+export PATH="$PWD/.build/toolchain:$PATH"
+```
+
+On a fresh checkout, use Stack on your PATH instead. The build and test commands are the same.
+
+```sh
+npm --prefix npm-interop ci
+npm --prefix npm-interop test
+stack build --fast purescript:exe:purs
+stack exec -- node --test npm-interop/native.test.mjs
+stack test --fast
+```
+
+The [native tests](npm-interop/native.test.mjs) fetch Effect and Prelude using Spago. They compile and execute real packages and change installed declarations between builds. To use a specific compiler, set `PURS` to its absolute path.
+
+To run the direct call example with this checkout, first run the native tests so the demo dependencies are available. Then run these commands from the repository root.
+
+```sh
+cd npm-interop
+stack exec -- purs compile native/Direct.purs support/JS/Npm.purs 'demo/.spago/p/*/src/**/*.purs' --npm-worker "$PWD/worker.ts"
+node --input-type=module -e 'import { render } from "./output/Direct/index.js"; console.log(render("# Hello")())'
+```
+
+In your project, install the npm packages and compile your sources with the fork. Include the [support module](npm-interop/support/JS/Npm.purs) for promises and unions. Its two opaque types have nominal roles and preserve the JavaScript value unchanged. If you leave a result unannotated, bring the relevant modules into the dependency graph with `import Effect (Effect)` and, when needed, `import JS.Npm (JSUnion, Promise)`.
+
+```sh
+purs compile 'src/**/*.purs' '.spago/p/*/src/**/*.purs' /absolute/path/to/npm-interop/support/JS/Npm.purs --npm-worker /absolute/path/to/npm-interop/worker.ts
+```
+
+The flag names a script the compiler executes with Node. Use a trusted worker. Resolution starts in the emitted module's directory, so the output must be able to resolve the intended package. The [worker](npm-interop/worker.ts) uses TypeScript 5.9.3 with strict NodeNext checking. Explicit foreign imports still require primitive inputs and an `Effect` returning `String`, `Number` or `Boolean`.
+
+The older [stock compiler demo](npm-interop/demo.ts) still works with `npm --prefix npm-interop run demo`. It supplies the signature by hand and writes an ignored adapter next to its source. The native example is separate so this file cannot hide missing compiler output.
+
+## First milestone — checked imports
+
+1. [x] **Check the contract.** Give a TypeScript checker a normalized import, its argument types and its expected return type. Resolve an ESM named export in the consuming project's package context. Verify an actual call using strict TypeScript. Cover a valid import, wrong argument, wrong result, missing export and untyped declarations. Reject unsupported types with an explanation.
+2. [x] **Compile and run the example with the existing FFI.** Exercise the same contract with stock `purs`, an adapter and the real npm package. The call must happen inside the `Effect` thunk. This isolates type and calling-convention mistakes before changing the language.
+3. [x] **Teach the compiler the syntax.** Add contextual parsing to [Parser.y](src/Language/PureScript/CST/Parser.y), carry the package specifier and source span through the CST and [conversion](src/Language/PureScript/CST/Convert.hs), and keep `from` usable as an ordinary identifier. Add parser and diagnostic fixtures.
+4. [x] **Connect the checker.** Collect named imports from the checked module and resolved environment in [Make.hs](src/Language/PureScript/Make.hs), after [type checking](src/Language/PureScript/TypeChecker.hs) and before CoreFn. This includes private imports. Externs only cover exports and CoreFn drops foreign signatures. Gate builds with `--npm-worker PATH`. Pass a batch to a Node worker and map each diagnostic to its original declaration. Leave ordinary `foreign import` unchanged.
+5. [x] **Generate the adapter.** Start with the existing [FFI output path](src/Language/PureScript/Make/Actions.hs). Emit a named ESM import and a curried wrapper that delays invocation until the effect runs. Keep generated exports separate from handwritten FFI. Decide how to represent imports in CoreFn before supporting alternative backends.
+6. [x] **Prove upgrades work.** Compile twice without editing the PureScript source. Change a fixture package's return type and require a failure on the second build. Initially recheck npm-dependent modules on every build. Optimize caching only after this test passes.
+
+**Exit criteria** — A clean checkout can compile and run the example without user-authored JS. The wrong argument, wrong result and missing package cases point to the right source span. Changing only the npm dependency invalidates the check. A non-npm project needs no additional tooling. The [parser tests](tests/TestCst.hs), [failing fixture](tests/purs/failing/NpmImportEmptySpecifier.purs), [native example](npm-interop/native/Example.purs) and upstream suite pass.
+
+## Second milestone — infer direct calls
+
+1. [x] Parse npm namespaces separately from PureScript imports. Interpret `Alias.fn(x)` as an npm call only for an npm alias. Keep zero and multiple arguments together. Inside a larger application such as `f Id.nanoid(7)`, group the npm call before applying `f`.
+2. [x] [Lower each call](src/Language/PureScript/Make/NpmCalls.hs) to a private binding with a fresh type variable for each argument and an independent result. Run PureScript inference once to capture the typed arguments. The temporary signatures stay inside the compiler.
+3. [x] [Send a batch](src/Language/PureScript/Make/Npm.hs) containing these arguments and any explicit npm imports. Preserve literal values and closed record fields. The [TypeScript checker](npm-interop/checker.ts) resolves the calls and emits the same adapters it checked. It receives no expected return type for direct calls.
+4. [x] [Check the module again](src/Language/PureScript/Make.hs) using concrete signatures that wrap each inferred result in `Effect`. Emit only the final types. Modules without direct calls use the usual single type check. Modules without npm usage never start the worker.
+5. [x] Test the overloads above, omitted options, excess fields, wrong arity, missing input types, inferred exports across modules, mixed FFI and declaration upgrades.
+
+**Limits.** This version handles named functions, primitive inputs and closed records. Adapters rebuild records from their known fields, so excess-property checking also applies to record variables. Results may be primitives, promises or unions of two supported alternatives. The support module supplies no promise runner or union decoder. Annotate unresolved inputs, for example `(input :: String)`. A call whose inputs depend on another unresolved npm result may need an intermediate annotation, as in this [tested example](npm-interop/native.test.mjs).
+
+```purescript
+render :: { async :: Boolean } -> Effect (JSUnion String (Promise String))
+render opts = do
+  input <- Marked.parse("ok", { async: false })
+  Marked.parse((input :: String), opts)
+```
+
+This example also needs `import Prelude (bind)` for `do` notation. The compiler rechecks modules with npm calls on every build so declaration changes take effect immediately. The IDE import editor currently manages ordinary imports only up to the first npm import. Keep npm imports last if you use that editor.
+
+## Next milestones
+
+### 3. Keep complex types in TypeScript
+
+Use typed opaque references for class instances and intermediate generic values. Keep the method receiver intact. Start with references local to a module. Use `Zod.object({ name: Zod.string() })` as a test case. The schema can stay opaque while the parsed value becomes a PureScript record. Define stable identities before exporting opaque types across module boundaries. Never persist a TypeScript process's internal type IDs.
+
+### 4. Support callbacks and larger projects
+
+Check contextual callback arguments, adapt effectful callbacks, and distinguish synchronous exceptions, promise rejection and cancellation. Share a persistent TypeScript project between batches. Track package resolution, declaration dependencies, compiler options and TS version for cache invalidation. Verify that the package resolved from emitted JS matches the one checked, including workspaces with multiple versions.
+
+### 5. Integrate the editor and build tools
+
+Use the same resolver for `purs ide`, completion, documentation, go-to-definition and diagnostics. Index available exports without generating bindings for every symbol. Measure cold builds, incremental edits, worker memory and successful calls on representative projects before adding Spago configuration.
+
+## Design boundaries
+
+- PureScript controls effects and the representation of values it exposes. TypeScript resolves packages, overloads and instantiated generics. No reimplementation of the TS type system.
+- Start with named ESM functions and primitive arguments. An `Int` can be passed as a JS number. A JS number alone cannot justify an `Int` result. Keep JS calls effectful by default.
+- Preserve omitted properties, `undefined` and `null` separately. Explicitly copy mutable values or keep them opaque. Require an explicit unsafe choice for `any`.
+- A successful check establishes compatibility with installed declarations. Include runtime tests for misleading declarations, exceptions and mutation. Never assume a declaration proves purity or runtime behavior.
+- Resolve calls using argument types before checking the expected result. Do not let a contextual result type or a cast hide an incompatible API.
+
+## Decisions to revisit before generalizing
+
+- Should direct JS calls require an explicit marker to distinguish them from ordinary application and record access?
+- How should projects pin TypeScript, choose module resolution and configure the worker?
+- Which unions can safely become native PureScript values, and which need a runtime discriminator or user-supplied decoder?

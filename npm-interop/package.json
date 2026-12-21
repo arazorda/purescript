@@ -1,0 +1,21 @@
+{
+  "name": "purs-npm-interop",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "test": "tsc --noEmit && node --test checker.test.ts worker.test.ts calls.test.ts",
+    "test:native": "node --test native.test.mjs",
+    "demo": "node demo.ts"
+  },
+  "dependencies": {
+    "typescript": "5.9.3"
+  },
+  "devDependencies": {
+    "@types/node": "22",
+    "marked": "18.4.2",
+    "nanoid": "5.1.16"
+  }
+}

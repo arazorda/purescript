@@ -418,9 +418,11 @@ data Declaration
   --
   | BindingGroupDeclaration (NEL.NonEmpty ((SourceAnn, Ident), NameKind, Expr))
   -- |
-  -- A foreign import declaration (name, type)
+  -- A foreign import declaration (name, type, npm package specifier).
+  -- The specifier is @Just@ for @foreign import name from "pkg" :: type@ and
+  -- @Nothing@ for an ordinary foreign import backed by a companion FFI module.
   --
-  | ExternDeclaration SourceAnn Ident SourceType
+  | ExternDeclaration SourceAnn Ident SourceType (Maybe Text)
   -- |
   -- A data type foreign import (name, kind)
   --
@@ -433,6 +435,11 @@ data Declaration
   -- A module import (module name, qualified/unqualified/hiding, optional "qualified as" name)
   --
   | ImportDeclaration SourceAnn ModuleName ImportDeclarationType (Maybe ModuleName)
+  -- |
+  -- An npm package import (decoded package specifier, alias), from
+  -- @import npm "specifier" as Alias@
+  --
+  | NpmImportDeclaration SourceAnn Text ModuleName
   -- |
   -- A type class declaration (name, argument, implies, member declarations)
   --
@@ -500,10 +507,11 @@ declSourceAnn (TypeDeclaration td) = tydeclSourceAnn td
 declSourceAnn (ValueDeclaration vd) = valdeclSourceAnn vd
 declSourceAnn (BoundValueDeclaration sa _ _) = sa
 declSourceAnn (BindingGroupDeclaration ds) = let ((sa, _), _, _) = NEL.head ds in sa
-declSourceAnn (ExternDeclaration sa _ _) = sa
+declSourceAnn (ExternDeclaration sa _ _ _) = sa
 declSourceAnn (ExternDataDeclaration sa _ _) = sa
 declSourceAnn (FixityDeclaration sa _) = sa
 declSourceAnn (ImportDeclaration sa _ _ _) = sa
+declSourceAnn (NpmImportDeclaration sa _ _) = sa
 declSourceAnn (TypeClassDeclaration sa _ _ _ _ _) = sa
 declSourceAnn (TypeInstanceDeclaration sa _ _ _ _ _ _ _ _) = sa
 
@@ -517,7 +525,7 @@ declName :: Declaration -> Maybe Name
 declName (DataDeclaration _ _ n _ _) = Just (TyName n)
 declName (TypeSynonymDeclaration _ n _ _) = Just (TyName n)
 declName (ValueDeclaration vd) = Just (IdentName (valdeclIdent vd))
-declName (ExternDeclaration _ n _) = Just (IdentName n)
+declName (ExternDeclaration _ n _ _) = Just (IdentName n)
 declName (ExternDataDeclaration _ n _) = Just (TyName n)
 declName (FixityDeclaration _ (Left (ValueFixity _ _ n))) = Just (ValOpName n)
 declName (FixityDeclaration _ (Right (TypeFixity _ _ n))) = Just (TyOpName n)
@@ -525,6 +533,7 @@ declName (TypeClassDeclaration _ n _ _ _ _) = Just (TyClassName n)
 declName (TypeInstanceDeclaration _ _ _ _ n _ _ _ _) = IdentName <$> hush n
 declName (RoleDeclaration RoleDeclarationData{..}) = Just (TyName rdeclIdent)
 declName ImportDeclaration{} = Nothing
+declName NpmImportDeclaration{} = Nothing
 declName BindingGroupDeclaration{} = Nothing
 declName DataBindingGroupDeclaration{} = Nothing
 declName BoundValueDeclaration{} = Nothing
@@ -762,6 +771,13 @@ data Expr
   -- A value with source position information
   --
   | PositionedValue SourceSpan [Comment] Expr
+  -- |
+  -- A JavaScript-style call of an npm import member with zero or several
+  -- arguments (span of the whole call, alias, member, arguments), from
+  -- @Alias.member()@ or @Alias.member(a, b)@. A single-argument call
+  -- @Alias.member(a)@ is parsed as an ordinary application instead.
+  --
+  | NpmCall SourceSpan ModuleName Ident [Expr]
   deriving (Show, Generic, NFData)
 
 -- |

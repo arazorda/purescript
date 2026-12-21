@@ -1,6 +1,7 @@
 module Language.PureScript.Make.BuildPlan
   ( BuildPlan(bpEnv, bpIndex)
   , BuildJobResult(..)
+  , CachePolicy(..)
   , buildJobSuccess
   , construct
   , getResult
@@ -51,8 +52,11 @@ newtype BuildJob = BuildJob
     -- ^ Note: an empty MVar indicates that the build job has not yet finished.
   }
 
+-- npm declarations are external inputs whose dependency graph is not yet cached.
+data CachePolicy = CacheInputs | RecheckNpm
+
 data BuildJobResult
-  = BuildJobSucceeded !MultipleErrors !ExternsFile
+  = BuildJobSucceeded !CachePolicy !MultipleErrors !ExternsFile
   -- ^ Succeeded, with warnings and externs
   --
   | BuildJobFailed !MultipleErrors
@@ -62,7 +66,7 @@ data BuildJobResult
   -- ^ The build job was not run, because an upstream build job failed
 
 buildJobSuccess :: BuildJobResult -> Maybe (MultipleErrors, ExternsFile)
-buildJobSuccess (BuildJobSucceeded warnings externs) = Just (warnings, externs)
+buildJobSuccess (BuildJobSucceeded _ warnings externs) = Just (warnings, externs)
 buildJobSuccess _ = Nothing
 
 -- | Information obtained about a particular module while constructing a build
@@ -103,7 +107,7 @@ collectResults
   => BuildPlan
   -> m (M.Map ModuleName BuildJobResult)
 collectResults buildPlan = do
-  let prebuiltResults = M.map (BuildJobSucceeded (MultipleErrors []) . pbExternsFile) (bpPrebuilt buildPlan)
+  let prebuiltResults = M.map (BuildJobSucceeded CacheInputs (MultipleErrors []) . pbExternsFile) (bpPrebuilt buildPlan)
   barrierResults <- traverse (readMVar . bjResult) $ bpBuildJobs buildPlan
   pure (M.union prebuiltResults barrierResults)
 
