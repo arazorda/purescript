@@ -58,9 +58,14 @@ function project(t: TestContext) {
     export declare function pending(): Promise<Counter>
     export declare function loose(x: any): string
     export declare function shapes(flag: boolean): { a: number } | { b: string }
+    export declare function remote(flag: boolean): Promise<{ n: number }> | { n: number }
     export declare function mixed(flag: boolean): { n: number } | string
     export declare function shapesLater(flag: boolean): Promise<{ a: number } | { b: string }>
   `, `
+    import { runInNewContext } from "node:vm"
+    export function remote(flag) {
+      return flag ? runInNewContext("Promise.resolve({ n: 2, extra: true })") : { n: 3, extra: true }
+    }
     export function mixed(flag) { return flag ? { n: 1 } : "text" }
     export function items() { return ["a"] }
     export function shapes(flag) { return flag ? { a: 1 } : { b: "2" } }
@@ -270,4 +275,11 @@ test("checks callback inputs, results and annotations against the library", t =>
   assert.match(errorsAt(result, 11), /unsupported type 'unknown'/)
   assert.match(errorsAt(result, 12), /^TS2345:/)
   assert.match(errorsAt(result, 13), /^TS7006:|^TS2345:/)
+})
+
+test("a promise from another realm keeps its branch and copies its resolved record", async t => {
+  const { check, load } = project(t)
+  const adapter = await load(check([{ specifier: "counter", name: "remote", args: ["Boolean"] }]))
+  assert.deepEqual(await adapter.$npmCall0(true)(), { n: 2 })
+  assert.deepEqual(adapter.$npmCall0(false)(), { n: 3 })
 })

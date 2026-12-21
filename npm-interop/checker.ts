@@ -241,9 +241,10 @@ function copyValue(result: Result, value: string): string | undefined {
   if (!first && !second) return undefined
   // Members are sorted primitive, record, promise, and a union never has two
   // records or two promises that need copying, so the second member tells
-  // them apart: a promise is a Promise, a record the only object.
+  // them apart. Data records cannot have callable fields. Checking then
+  // also handles promises constructed in another realm.
   const guard = typeof result.union[1] === "object" && "promise" in result.union[1]
-    ? "v instanceof Promise"
+    ? 'typeof v?.then === "function"'
     : "typeof v === \"object\" && v !== null"
   return `((v) => ${guard} ? ${second ?? "v"} : ${first ?? "v"})(${value})`
 }
