@@ -673,7 +673,10 @@ dataMembers :: { (DataMembers ()) }
 
 moduleImport :: { ModuleImport () }
   : importDecl { ModuleImportDecl $1 }
-  | 'import' 'npm' string 'as' moduleName {% ModuleImportNpm <\$> toNpmImportDecl $1 $2 $3 $4 $5 }
+  | 'import' 'npm' npmSpecifier 'as' moduleName { ModuleImportNpm (NpmImportDecl () $1 $2 (fst $3) (snd $3) $4 $5) }
+
+npmSpecifier :: { (SourceToken, PSString) }
+  : string {% checkNpmSpecifier $1 }
 
 importDecl :: { ImportDecl () }
   : 'import' moduleName imports { ImportDecl () $1 $2 $3 Nothing }
@@ -710,7 +713,7 @@ decl :: { Declaration () }
   | ident manyOrEmpty(binderAtom) guardedDecl { DeclValue () (ValueBindingFields $1 $2 $3) }
   | fixity { DeclFixity () $1 }
   | 'foreign' 'import' ident '::' type {% when (isConstrained $5) (addFailure ([$1, $2, nameTok $3, $4] <> toList (flattenType $5)) ErrConstraintInForeignImportSyntax) *> pure (DeclForeign () $1 $2 (ForeignValue (Labeled $3 $4 $5))) }
-  | 'foreign' 'import' ident 'from' string '::' type {% do { npm <- toNpmImport $3 $4 $5; when (isConstrained $7) (addFailure ([$1, $2, nameTok $3, $4, fst $5, $6] <> toList (flattenType $7)) ErrConstraintInForeignImportSyntax); pure (DeclForeign () $1 $2 (ForeignNpmValue (Labeled npm $6 $7))) } }
+  | 'foreign' 'import' ident 'from' npmSpecifier '::' type {% do { when (isConstrained $7) (addFailure ([$1, $2, nameTok $3, $4, fst $5, $6] <> toList (flattenType $7)) ErrConstraintInForeignImportSyntax); pure (DeclForeign () $1 $2 (ForeignNpmValue (Labeled (NpmImport $3 $4 (fst $5) (snd $5)) $6 $7))) } }
   | 'foreign' 'import' 'data' properName '::' type { DeclForeign () $1 $2 (ForeignData $3 (Labeled (getProperName $4) $5 $6)) }
   | 'type' 'role' properName many(role) { DeclRole () $1 $2 (getProperName $3) $4 }
 

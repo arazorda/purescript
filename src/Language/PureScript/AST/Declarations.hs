@@ -771,21 +771,11 @@ data Expr
   -- A value with source position information
   --
   | PositionedValue SourceSpan [Comment] Expr
-  -- |
-  -- A JavaScript-style call of an npm import member with zero or several
-  -- arguments (span of the whole call, alias, member, arguments), from
-  -- @Alias.member()@ or @Alias.member(a, b)@. A single-argument call
-  -- @Alias.member(a)@ is parsed as an ordinary application instead.
-  --
-  | NpmCall SourceSpan ModuleName Ident [Expr]
-  -- |
-  -- A JavaScript-style method call on a local variable with zero or several
-  -- arguments (span of the whole call, receiver variable, method name,
-  -- arguments), from @value.method()@ or @value.method(a, b)@. A
-  -- single-argument call @value.method(a)@ is parsed as an ordinary
-  -- application of a record accessor instead.
-  --
-  | NpmMethodCall SourceSpan Ident Ident [Expr]
+  -- | Explicit zero- or multi-argument call. Single arguments parse as App.
+  | NpmCall SourceSpan NpmTarget Ident [Expr]
+  deriving (Show, Generic, NFData)
+
+data NpmTarget = NpmAlias ModuleName | NpmReceiver Ident
   deriving (Show, Generic, NFData)
 
 -- |

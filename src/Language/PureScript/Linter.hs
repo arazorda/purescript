@@ -212,8 +212,9 @@ lintUnused (Module modSS _ mn modDecls exports) =
         goNode (Branch val) = goTree val
 
     go (App v1 v2) = go v1 <> go v2
-    go (NpmCall _ _ _ args) = mconcat $ map go args
-    go (NpmMethodCall _ receiver _ args) = mconcat $ (S.singleton receiver, mempty) : map go args
+    go (NpmCall _ target _ args) = case target of
+      NpmAlias _ -> foldMap go args
+      NpmReceiver receiver -> (S.singleton receiver, mempty) <> foldMap go args
     go (VisibleTypeApp v _) = go v
     go (Unused v) = go v
     go (IfThenElse v1 v2 v3) = go v1 <> go v2 <> go v3

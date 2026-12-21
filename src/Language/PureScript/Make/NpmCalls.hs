@@ -3,8 +3,6 @@
 -- second pass, with concrete signatures from TypeScript, may reach codegen.
 module Language.PureScript.Make.NpmCalls
   ( Call
-  , CallQuery
-  , CallResult
   , Adapters(..)
   , lowerCalls
   , linkCalls
@@ -24,14 +22,14 @@ import Data.Set qualified as S
 import Data.Text (Text)
 import Data.Text qualified as T
 import Language.PureScript.AST
-import Language.PureScript.Environment (Environment, function, kindType, tyRecord)
+import Language.PureScript.Environment (Environment, function, kindType)
 import Language.PureScript.Environment qualified as Env
 import Language.PureScript.Errors (ErrorMessage(..), MultipleErrors(..), SimpleErrorMessage(..), errorMessage', onErrorMessages)
-import Language.PureScript.Label (Label(..))
+import Language.PureScript.Make.Npm (CallBatch(..), CallResult(..), CallTarget(..), Reference(..), effectType, isOpaqueType, supportTypes)
 import Language.PureScript.PSString (decodeString, mkString)
 import Language.PureScript.Linter.Imports (UsedImports)
-import Language.PureScript.Names (Ident(..), Name(..), ModuleName(..), ProperName(..), Qualified(..), QualifiedBy(..), pattern ByNullSourcePos, runIdent, runModuleName)
-import Language.PureScript.Types (SourceType, Type(TypeConstructor), everythingOnTypes, quantify, srcRCons, srcREmpty, srcTypeApp, srcTypeConstructor, srcTypeVar)
+import Language.PureScript.Names (Ident(..), Name(..), ModuleName, Qualified(..), QualifiedBy(..), pattern ByNullSourcePos, runIdent, runModuleName)
+import Language.PureScript.Types (Type(TypeConstructor), everythingOnTypes, quantify, srcTypeVar)
 
 data Target = Package ModuleName Text | Method Ident
 
@@ -46,12 +44,6 @@ data Call = Call
   , binding :: Ident
   , arity :: Int
   }
-
-type CallQuery = (SourceSpan, Text, Ident, [Expr])
-
--- The return type and contextual callback signatures keyed by argument
--- position in the PureScript application (including any method receiver).
-type CallResult = (SourceType, M.Map Int SourceType)
 
 data Adapters = Adapters (S.Set Ident) Text
 
@@ -84,9 +76,9 @@ lowerExpr
   :: MonadError MultipleErrors m
   => M.Map ModuleName Text -> Expr -> StateT (Int, [Call]) m Expr
 lowerExpr packages expr = case expr of
-  NpmMethodCall pos receiver name args ->
+  NpmCall pos (NpmReceiver receiver) name args ->
     direct pos (Method receiver) name (Var pos (Qualified ByNullSourcePos receiver) : args)
-  NpmCall pos alias name args -> case M.lookup alias packages of
+  NpmCall pos (NpmAlias alias) name args -> case M.lookup alias packages of
     Nothing -> throwError $ errorMessage' pos $ NpmImportError $
       "No npm import with alias " <> runModuleName alias <> "."
     Just package -> direct pos (Package alias package) name args
@@ -190,7 +182,7 @@ filterCallWarnings _ (MultipleErrors warnings) = MultipleErrors (filter actionab
   actionable (ErrorMessage _ (MissingTypeDeclaration _ ty)) =
     not (everythingOnTypes (||) opaque ty)
   actionable _ = True
-  opaque (TypeConstructor _ (Qualified _ (ProperName name))) = "$NpmRef" `T.isPrefixOf` name
+  opaque (TypeConstructor _ (Qualified _ name)) = isOpaqueType name
   opaque _ = False
 
 -- | Show the source call in type errors, even after name resolution has
@@ -203,20 +195,18 @@ restoreCallNames calls = onErrorMessages $ \(ErrorMessage hints err) ->
   explain (TransitiveExportError _ hidden) | any isOpaque hidden =
     NpmImportError "An opaque npm result is local to this module. Use it here and export the resulting data instead."
   explain e = e
-  isOpaque (TypeRef _ (ProperName name) _) = "$NpmRef" `T.isPrefixOf` name
+  isOpaque (TypeRef _ name _) = isOpaqueType name
   isOpaque _ = False
 
   byName = M.fromList [(c.binding, c) | c <- calls]
   (_, rewrite, _) = everywhereOnValues id recover id
   recover (Var _ (Qualified _ name)) | Just c <- M.lookup name byName =
     case c.target of
-      Package alias _ -> NpmCall c.site alias c.member []
-      Method receiver -> NpmMethodCall c.site receiver c.member []
-  recover (App (NpmCall pos alias name args) arg) = NpmCall pos alias name (args ++ [arg])
-  recover (App (NpmMethodCall pos receiver name []) (Var _ (Qualified _ obj))) | receiver == obj =
-    NpmMethodCall pos receiver name []
-  recover (App (NpmMethodCall pos receiver name args) arg) =
-    NpmMethodCall pos receiver name (args ++ [arg])
+      Package alias _ -> NpmCall c.site (NpmAlias alias) c.member []
+      Method receiver -> NpmCall c.site (NpmReceiver receiver) c.member []
+  -- The receiver is the first argument of the lowered call.
+  recover (App call@(NpmCall _ (NpmReceiver receiver) _ []) (Var _ (Qualified _ obj))) | receiver == obj = call
+  recover (App (NpmCall pos target name args) arg) = NpmCall pos target name (args ++ [arg])
   recover e = e
 
   restore (ErrorInExpression e) = ErrorInExpression (rewrite e)
@@ -229,32 +219,29 @@ restoreCallNames calls = onErrorMessages $ \(ErrorMessage hints err) ->
 specializeCalls
   :: MonadError MultipleErrors m
   => Environment
-  -> ([Declaration] -> [CallQuery] -> m ([CallResult], Text))
+  -> (CallBatch -> m ([CallResult], Text))
   -> [Call] -> Bindings -> Module -> Module -> m (Module, Adapters, UsedImports)
 specializeCalls env resolve calls bound (Module ss comments mn decls exps) checked = do
   let found = argumentsByName calls (getModuleDeclarations checked)
   queries <- traverse (query found) calls
-  (resolved, js) <- resolve (getModuleDeclarations checked) queries
-  let results = map fst resolved
-  unless (length results == length calls) $
-    throwError $ errorMessage' ss $ NpmImportError "Wrong number of results from the npm checker."
-  let indexed = zip [0 :: Int ..] results
-      markers = M.fromList $ concat
-        [ [(marker "Ref" i, ty), (marker "Invoke" i, actionType ty)] | (i, ty) <- indexed ]
+  (results, js) <- resolve (CallBatch (getModuleDeclarations checked) reference queries)
+  let typed = zip calls results
+  forM_ typed $ \(c, r) -> forM_ (support r.callType) $ \name ->
+    unless (M.member name (Env.types env)) $
+      throwError $ errorMessage' c.site $ NpmImportError $
+        if name == effectType
+          then "Direct npm calls return Effect. Add import Effect (Effect) to this module."
+          else "This call returns a promise or union. Include support/JS/Npm.purs and import JS.Npm (JSUnion, Promise)."
+  let types = M.fromList [ (c.binding, r.callType) | (c, r) <- typed ]
       -- Each opaque result belongs to a private nominal type. The compiler's
       -- transitive export check also catches escapes nested inside other types.
-      opaque = [ ExternDataDeclaration (c.site, []) name kindType
-               | (c, TypeConstructor _ (Qualified (ByModuleName origin) name)) <- zip calls results
-               , origin == mn ]
-  signatures <- sequence (zipWith3 (signature markers) calls queries resolved)
-  let types = M.fromList signatures
+      opaque = [ ExternDataDeclaration (c.site, []) name kindType | (c, CallResult _ (Just name)) <- typed ]
       -- Generated signatures bypass name resolution. Account for the support
       -- types they introduce so the linter won't suggest removing their imports.
-      needed = foldMap (everythingOnTypes S.union supportType . snd) signatures
       used = M.fromListWith (<>)
         [ (origin, [Qualified (maybe ByNullSourcePos ByModuleName alias) (TyName name)])
         | ImportDeclaration _ origin _ alias <- decls
-        , (modName, name) <- S.toList needed
+        , Qualified (ByModuleName modName) name <- S.toList (foldMap (support . callType) results)
         , origin == modName
         ]
       replace (ExternDeclaration ann name _ _) | Just ty <- M.lookup name types =
@@ -262,62 +249,24 @@ specializeCalls env resolve calls bound (Module ss comments mn decls exps) check
       replace d = d
   pure (Module ss comments mn (opaque ++ map replace decls) exps, Adapters (M.keysSet types) js, used)
   where
-  query found c = case M.lookup c.binding found of
-    Just args -> do
-      let pkg = case c.target of
-            Package _ spec -> spec
-            Method _ -> ""
-      pure (c.site, pkg, c.member, map mark args)
-    Nothing -> throwError $ errorMessage' c.site $ NpmImportError "Could not recover the npm call arguments."
+  query found c = case (c.target, M.lookup c.binding found) of
+    (Package _ specifier, Just args) -> pure (c.site, Export specifier, c.member, args)
+    (Method _, Just (receiver : args)) -> pure (c.site, Receiver receiver, c.member, args)
+    _ -> throwError $ errorMessage' c.site $ NpmImportError "Could not recover the npm call arguments."
 
   numbers = M.fromList [(c.binding, (i, c.arity)) | (i, c) <- zip [0 :: Int ..] calls]
-  marker kind i = Ident ("$npm" <> kind <> T.pack (show i))
-  reference pos kind i = Var pos (Qualified ByNullSourcePos (marker kind i))
   -- Only direct arguments and inline fields are edges. A general expression
   -- involving a handle must be type checked as an ordinary PureScript value.
-  mark expr = case application expr of
-    (Var pos key, []) | Just producer <- M.lookup key bound
-                      , Just (i, _) <- M.lookup producer numbers -> reference pos "Ref" i
-    (Var pos (Qualified _ name), args) | Just (i, n) <- M.lookup name numbers
-                                       , length args == n -> reference pos "Invoke" i
-    _ -> case expr of
-      TypedValue b e ty -> TypedValue b (mark e) ty
-      PositionedValue pos cs e -> PositionedValue pos cs (mark e)
-      Literal pos (ObjectLiteral fields) -> Literal pos (ObjectLiteral (map (fmap mark) fields))
-      e -> e
+  reference expr = case application expr of
+    (Var _ key, []) | Just producer <- M.lookup key bound
+                    , Just (i, _) <- M.lookup producer numbers -> Just (ValueOf i)
+    (Var _ (Qualified _ name), args) | Just (i, n) <- M.lookup name numbers
+                                     , length args == n -> Just (EffectOf i)
+    _ -> Nothing
 
-  supportType (TypeConstructor _ (Qualified (ByModuleName origin) name))
-    | origin == ModuleName "Effect" || origin == ModuleName "JS.Npm" = S.singleton (origin, name)
-  supportType _ = S.empty
-
-  actionType = srcTypeApp (srcTypeConstructor (Qualified (ByModuleName (ModuleName "Effect")) (ProperName "Effect")))
-
-  signature markers c (_, _, _, args) (result, callbacks) = do
-    let specialize (i, arg) = case M.lookup i callbacks of
-          Just ty -> pure ty
-          Nothing -> argumentType markers c.site Nothing arg
-    argTypes <- traverse specialize (zip [0 ..] args)
-    let action = actionType result
-    forM_ (everythingOnTypes S.union supportType action) $ \(origin, name) ->
-      unless (M.member (Qualified (ByModuleName origin) name) (Env.types env)) $
-        throwError $ errorMessage' c.site $ NpmImportError $
-          if origin == ModuleName "Effect"
-            then "Direct npm calls return Effect. Add import Effect (Effect) to this module."
-            else "This call returns a promise or union. Include support/JS/Npm.purs and import JS.Npm (JSUnion, Promise)."
-    pure (c.binding, foldr function action argTypes)
-
-  -- Rebuild record types where an argument was an edge. The probe's
-  -- unknowns for these fields must never reach the real signatures.
-  argumentType markers pos known = \case
-    Var _ (Qualified _ name) | Just ty <- M.lookup name markers -> pure ty
-    TypedValue _ e ty -> argumentType markers pos (Just ty) e
-    PositionedValue _ _ e -> argumentType markers pos known e
-    Literal _ (ObjectLiteral fields) -> do
-      let field (key, value) row = do
-            ty <- argumentType markers pos Nothing value
-            srcRCons (Label key) ty <$> row
-      srcTypeApp tyRecord <$> foldr field (pure srcREmpty) fields
-    _ -> maybe (throwError $ errorMessage' pos $ NpmImportError "Please annotate this npm argument.") pure known
+  support = everythingOnTypes S.union $ \case
+    TypeConstructor _ name | name `elem` supportTypes -> S.singleton name
+    _ -> S.empty
 
 -- Only take complete applications, never intermediate curried prefixes.
 argumentsByName :: [Call] -> [Declaration] -> M.Map Ident [Expr]

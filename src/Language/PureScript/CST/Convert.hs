@@ -350,9 +350,9 @@ convertExpr fileName = go
           Nothing -> []
       positioned ann $ case a of
         ExprIdent _ (QualifiedName _ (Just alias) member) ->
-          AST.NpmCall (fst ann) alias (ident member) args
+          AST.NpmCall (fst ann) (AST.NpmAlias alias) (ident member) args
         ExprRecordAccessor _ (RecordAccessor (ExprIdent _ (QualifiedName _ Nothing receiver)) _ (Separated (Label (SourceToken _ (TokLowerName [] method)) _) [])) ->
-          AST.NpmMethodCall (fst ann) (ident receiver) (N.Ident method) args
+          AST.NpmCall (fst ann) (AST.NpmReceiver (ident receiver)) (N.Ident method) args
         -- The parser rejects other callees; keep a well-formed AST regardless.
         _ -> foldl' AST.App (go a) args
     expr@(ExprVisibleTypeApp _ a _ b) -> do
@@ -730,23 +730,18 @@ convertModule :: String -> Module a -> AST.Module
 convertModule fileName module'@(Module _ _ modName exps _ imps decls _) = do
   let
     ann = uncurry (sourceAnnCommented fileName) $ moduleRange module'
-    imps' = convertModuleImport fileName <$> imps
+    imps' = convertModuleImport <$> imps
     decls' = convertDeclaration fileName =<< decls
     exps' = map (convertExport fileName) . toList . wrpValue <$> exps
   uncurry AST.Module ann (nameValue modName) (imps' <> decls') exps'
-
-convertModuleImport :: String -> ModuleImport a -> AST.Declaration
-convertModuleImport fileName = \case
-  ModuleImportDecl decl -> do
-    let (a, b, c, d) = convertImportDecl fileName decl
-    AST.ImportDeclaration a b c d
-  ModuleImportNpm decl ->
-    convertNpmImportDecl fileName decl
-
-convertNpmImportDecl :: String -> NpmImportDecl a -> AST.Declaration
-convertNpmImportDecl fileName decl@(NpmImportDecl { npmImpSpecifier, npmImpAlias }) = do
-  let ann = uncurry (sourceAnnCommented fileName) $ npmImportDeclRange decl
-  AST.NpmImportDeclaration ann (Text.pack (decodeStringWithReplacement npmImpSpecifier)) (nameValue npmImpAlias)
+  where
+  convertModuleImport = \case
+    ModuleImportDecl decl -> do
+      let (a, b, c, d) = convertImportDecl fileName decl
+      AST.ImportDeclaration a b c d
+    ModuleImportNpm decl@NpmImportDecl{ npmImpSpecifier, npmImpAlias } ->
+      AST.NpmImportDeclaration (uncurry (sourceAnnCommented fileName) $ npmImportDeclRange decl)
+        (Text.pack (decodeStringWithReplacement npmImpSpecifier)) (nameValue npmImpAlias)
 
 ctrFields :: [N.Ident]
 ctrFields = [N.Ident ("value" <> Text.pack (show (n :: Integer))) | n <- [0..]]

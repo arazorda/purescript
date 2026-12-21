@@ -17,7 +17,7 @@ import Language.PureScript.CST qualified as CST
 import Language.PureScript.Errors.JSON (JSONResult(..), toJSONErrors)
 import Language.PureScript.Glob (toInputGlobs, PSCGlobs(..), warnFileTypeNotFound)
 import Language.PureScript.Make (buildMakeActionsWithNpm, inferForeignModules, runMake)
-import Language.PureScript.Make.NpmSession (withNpmSession, withNpmSessionWithCache)
+import Language.PureScript.Make.NpmSession (withNpmSessionCache)
 import Options.Applicative qualified as Opts
 import SharedCLI qualified
 import System.Console.ANSI qualified as ANSI
@@ -73,10 +73,8 @@ compile PSCMakeOptions{..} = do
   moduleFiles <- readUTF8FilesT input
   -- Successful npm checks are kept with the output they describe. The IDE
   -- server and library users run without a cache.
-  let withSession
-        | pscmNpmCache = withNpmSessionWithCache (pscmOutputDir </> ".npm-cache")
-        | otherwise = withNpmSession
-  (makeErrors, makeWarnings) <- withSession $ \session -> runMake pscmOpts $ do
+  let npmCache = if pscmNpmCache then Just (pscmOutputDir </> ".npm-cache") else Nothing
+  (makeErrors, makeWarnings) <- withNpmSessionCache npmCache $ \session -> runMake pscmOpts $ do
     ms <- CST.parseModulesFromFiles id moduleFiles
     let filePathMap = M.fromList $ map (\(fp, pm) -> (P.getModuleName $ CST.resPartial pm, Right fp)) ms
     foreigns <- inferForeignModules filePathMap

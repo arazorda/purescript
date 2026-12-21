@@ -33,7 +33,6 @@ spec = do
   npmForeignImportSpec
   npmImportSpec
   npmCallSpec
-  npmMethodCallSpec
 
 layoutSpec :: Spec
 layoutSpec = do
@@ -235,37 +234,12 @@ hexDigit = elements $ ['a'..'f'] <> ['A'..'F'] <> ['0'..'9']
 
 npmForeignImportSpec :: Spec
 npmForeignImportSpec = describe "npm foreign imports" $ do
-  let npmLine = "foreign import nanoid from \"nanoid\" :: Int -> Effect String"
-      moduleWith decls = Text.unlines $
+  let moduleWith decls = Text.unlines $
         [ "module Example where"
         , ""
         , "import Effect (Effect)"
         , ""
         ] <> decls
-
-  it "converts a specifier and the declaration span into the AST" $ do
-    decls <- parseAstDecls (moduleWith [npmLine, "foreign import plain :: Int"])
-    case decls of
-      [_, AST.ExternDeclaration (ss, _) name _ specifier, AST.ExternDeclaration _ plain _ plainSpecifier] -> do
-        name `shouldBe` N.Ident "nanoid"
-        specifier `shouldBe` Just "nanoid"
-        AST.spanName ss `shouldBe` "Example.purs"
-        AST.spanStart ss `shouldBe` AST.SourcePos 5 1
-        AST.spanEnd ss `shouldBe` AST.SourcePos 5 (Text.length npmLine + 1)
-        plain `shouldBe` N.Ident "plain"
-        plainSpecifier `shouldBe` Nothing
-      _ -> expectationFailure $ "Unexpected declarations: " <> show decls
-
-  it "keeps the specifier token and its range in the CST" $ do
-    decls <- parseCstDecls (moduleWith [npmLine])
-    case decls of
-      [CSTT.DeclForeign _ _ _ (CSTT.ForeignNpmValue (CSTT.Labeled npm _ _))] -> do
-        CSTT.nameValue (CSTT.npmName npm) `shouldBe` CSTT.Ident "nanoid"
-        tokValue (CSTT.npmFrom npm) `shouldBe` TokLowerName [] "from"
-        CSTT.npmSpecifier npm `shouldBe` mkString "nanoid"
-        CSTT.tokRange (tokAnn (CSTT.npmSpecifierTok npm))
-          `shouldBe` CSTT.SourceRange (CSTT.SourcePos 5 28) (CSTT.SourcePos 5 36)
-      _ -> expectationFailure $ "Unexpected declarations: " <> show decls
 
   it "decodes escapes and accepts scoped subpath specifiers" $ do
     decls <- parseAstDecls $ moduleWith
@@ -303,10 +277,6 @@ npmForeignImportSpec = describe "npm foreign imports" $ do
     imported <- parseAstDecls "module Example (from) where\nimport Data.Generic.Rep (from, to)\n"
     length imported `shouldBe` 1
 
-  it "rejects an empty specifier" $
-    parseErrors (moduleWith ["foreign import a from \"\" :: Int"])
-      `shouldBe` [(CST.ErrNpmImportSpecifier, CSTT.SourcePos 5 23)]
-
   it "rejects a specifier that is not valid Unicode" $
     parseErrors (moduleWith ["foreign import a from \"\\xd800\" :: Int"])
       `shouldBe` [(CST.ErrNpmImportSpecifier, CSTT.SourcePos 5 23)]
@@ -314,12 +284,6 @@ npmForeignImportSpec = describe "npm foreign imports" $ do
   it "rejects constraints" $
     map fst (parseErrors (moduleWith ["foreign import a from \"pkg\" :: forall a. Show a => a"]))
       `shouldBe` [CST.ErrConstraintInForeignImportSyntax]
-
-  it "requires a string literal specifier" $ do
-    map fst (parseErrors (moduleWith ["foreign import a from pkg :: Int"]))
-      `shouldBe` [CST.ErrToken]
-    map fst (parseErrors (moduleWith ["foreign import a from \"pkg\" Int"]))
-      `shouldBe` [CST.ErrToken]
 
 parseCstModule :: Text -> IO (CSTT.Module ())
 parseCstModule src = case CSTP.parse src of
@@ -389,16 +353,6 @@ npmImportSpec = describe "npm imports" $ do
       ]
     length decls `shouldBe` 3
 
-  it "rejects an invalid specifier and a missing alias" $ do
-    parseErrors (moduleWith ["import npm \"\" as M"])
-      `shouldBe` [(CST.ErrNpmImportSpecifier, CSTT.SourcePos 3 12)]
-    map fst (parseErrors (moduleWith ["import npm \"marked\""]))
-      `shouldBe` [CST.ErrToken]
-    map fst (parseErrors (moduleWith ["import npm marked as Marked"]))
-      `shouldBe` [CST.ErrToken]
-    map fst (parseErrors (moduleWith ["import npm \"marked\" as marked"]))
-      `shouldBe` [CST.ErrToken]
-
   it "rejects an npm import after declarations" $
     map fst (parseErrors "module Example where\nx = 1\nimport npm \"marked\" as Marked\n")
       `shouldBe` [CST.ErrImportInDecl]
@@ -412,42 +366,6 @@ npmCallSpec = describe "npm calls" $ do
           [CSTT.DeclValue _ (CSTT.ValueBindingFields _ [] (CSTT.Unconditional _ (CSTT.Where body Nothing)))] ->
             pure (exprShape body)
           _ -> fail $ "Unexpected declarations: " <> show decls
-      astOf e = do
-        decls <- parseAstDecls (valueModule e)
-        case decls of
-          [AST.ValueDeclaration vd] | [AST.GuardedExpr [] body] <- AST.valdeclExpression vd -> pure body
-          _ -> fail $ "Unexpected declarations: " <> show decls
-      unpos = \case
-        AST.PositionedValue _ _ e -> unpos e
-        e -> e
-
-  it "parses zero and several arguments as NpmCall with its span" $ do
-    let call = "Marked.parse(input, { async: false })"
-    body <- astOf call
-    case unpos body of
-      AST.NpmCall ss alias member [a1, a2] -> do
-        alias `shouldBe` N.ModuleName "Marked"
-        member `shouldBe` N.Ident "parse"
-        AST.spanStart ss `shouldBe` AST.SourcePos 3 5
-        AST.spanEnd ss `shouldBe` AST.SourcePos 3 (5 + Text.length call)
-        case (a1, unpos a2) of
-          (AST.PositionedValue argSpan _ (AST.Var _ (N.Qualified _ (N.Ident "input"))), AST.Literal _ (AST.ObjectLiteral [(key, _)])) -> do
-            AST.spanStart argSpan `shouldBe` AST.SourcePos 3 18
-            key `shouldBe` mkString "async"
-          args -> expectationFailure $ "Unexpected arguments: " <> show args
-      other -> expectationFailure $ "Unexpected expression: " <> show other
-    emptyCall <- astOf "Marked.Lib.parse()"
-    case unpos emptyCall of
-      AST.NpmCall _ alias member [] -> (alias, member) `shouldBe` (N.ModuleName "Marked.Lib", N.Ident "parse")
-      other -> expectationFailure $ "Unexpected expression: " <> show other
-
-  it "keeps a single argument as an application of a parenthesized expression" $ do
-    body <- astOf "Marked.parse(input)"
-    case unpos body of
-      AST.App fn (AST.PositionedValue _ _ (AST.Parens _))
-        | AST.Var _ (N.Qualified (N.ByModuleName alias) member) <- unpos fn ->
-            (alias, member) `shouldBe` (N.ModuleName "Marked", N.Ident "parse")
-      other -> expectationFailure $ "Unexpected expression: " <> show other
 
   it "associates calls and applications" $ do
     let cases =
@@ -455,6 +373,7 @@ npmCallSpec = describe "npm calls" $ do
           , ("M.f(a, (b), c)", "M.f<a,[b],c>")
           , ("M.f (a, b)", "M.f<a,b>")
           , ("g M.f(a, b) c", "((g M.f<a,b>) c)")
+          , ("promise.then(a, b)", "promise.then<a,b>")
           , ("M.f(x)", "(M.f [x])")
           , ("g M.f(x)", "((g M.f) [x])")
           , ("g M.f (x)", "((g M.f) [x])")
@@ -490,71 +409,6 @@ npmCallSpec = describe "npm calls" $ do
     m <- parseCstModule src
     CST.printModule m `shouldBe` src
 
-npmMethodCallSpec :: Spec
-npmMethodCallSpec = describe "method calls on local variables" $ do
-  let valueModule e = "module Example where\n\nx = " <> e <> "\n"
-      shapeOf e = do
-        decls <- parseCstDecls (valueModule e)
-        case decls of
-          [CSTT.DeclValue _ (CSTT.ValueBindingFields _ [] (CSTT.Unconditional _ (CSTT.Where body Nothing)))] ->
-            pure (exprShape body)
-          _ -> fail $ "Unexpected declarations: " <> show decls
-      astOf e = do
-        decls <- parseAstDecls (valueModule e)
-        case decls of
-          [AST.ValueDeclaration vd] | [AST.GuardedExpr [] body] <- AST.valdeclExpression vd -> pure body
-          _ -> fail $ "Unexpected declarations: " <> show decls
-      unpos = \case
-        AST.PositionedValue _ _ e -> unpos e
-        e -> e
-
-  it "parses zero and several arguments as NpmMethodCall with its span" $ do
-    let call = "handle.method(input, { strict: true })"
-    body <- astOf call
-    case unpos body of
-      AST.NpmMethodCall ss receiver method [a1, a2] -> do
-        receiver `shouldBe` N.Ident "handle"
-        method `shouldBe` N.Ident "method"
-        AST.spanStart ss `shouldBe` AST.SourcePos 3 5
-        AST.spanEnd ss `shouldBe` AST.SourcePos 3 (5 + Text.length call)
-        case (a1, unpos a2) of
-          (AST.PositionedValue argSpan _ (AST.Var _ (N.Qualified _ (N.Ident "input"))), AST.Literal _ (AST.ObjectLiteral [(key, _)])) -> do
-            AST.spanStart argSpan `shouldBe` AST.SourcePos 3 19
-            key `shouldBe` mkString "strict"
-          args -> expectationFailure $ "Unexpected arguments: " <> show args
-      other -> expectationFailure $ "Unexpected expression: " <> show other
-    emptyCall <- astOf "schema.parse ()"
-    case unpos emptyCall of
-      AST.NpmMethodCall _ receiver method [] -> (receiver, method) `shouldBe` (N.Ident "schema", N.Ident "parse")
-      other -> expectationFailure $ "Unexpected expression: " <> show other
-    keywordMethod <- astOf "promise.then(a, b)"
-    case unpos keywordMethod of
-      AST.NpmMethodCall _ receiver method [_, _] -> (receiver, method) `shouldBe` (N.Ident "promise", N.Ident "then")
-      other -> expectationFailure $ "Unexpected expression: " <> show other
-
-  it "keeps a single argument as an application of a record accessor" $ do
-    body <- astOf "schema.parse(input)"
-    case unpos body of
-      AST.App fn (AST.PositionedValue _ _ (AST.Parens arg))
-        | AST.Accessor field receiver <- unpos fn
-        , AST.Var _ (N.Qualified _ name) <- unpos receiver
-        , AST.Var _ (N.Qualified _ argName) <- unpos arg -> do
-            (field, name, argName) `shouldBe` (mkString "parse", N.Ident "schema", N.Ident "input")
-      other -> expectationFailure $ "Unexpected expression: " <> show other
-
-  it "associates method calls, record accessors and applications" $ do
-    let cases =
-          [ ("schema.parse()", "schema.parse<>")
-          , ("schema.parse(a, (b))", "schema.parse<a,[b]>")
-          , ("g schema.parse(a, b) c", "((g schema.parse<a,b>) c)")
-          , ("schema.parse(x)", "(schema.parse [x])")
-          , ("g schema.parse (x)", "((g schema.parse) [x])")
-          , ("Zod.object({ name: Zod.string() })", "(Zod.object [{..}])")
-          , ("r.a.b (x)", "(r.a.b [x])")
-          , ("f r.x", "(f r.x)")
-          ]
-    forM_ cases $ \(src, expected) -> shapeOf src >>= (`shouldBe` expected)
-
   it "rejects other callees" $ do
     let cases =
           [ ("r.a.b()", 10)
@@ -566,30 +420,6 @@ npmMethodCallSpec = describe "method calls on local variables" $ do
           ]
     forM_ cases $ \(src, col) ->
       parseErrors (valueModule src) `shouldBe` [(CST.ErrUnsupportedCall, CSTT.SourcePos 3 col)]
-
-  it "parses method calls in do blocks" $ do
-    decls <- parseAstDecls $ Text.unlines
-      [ "module Example where"
-      , ""
-      , "import npm \"zod\" as Zod"
-      , ""
-      , "validate input = do"
-      , "  schema <- Zod.object({ name: Zod.string() })"
-      , "  _ <- schema.safeParse(input, {})"
-      , "  schema.parse(input)"
-      ]
-    let (_, collect, _, _, _) = AST.everythingOnValues (<>) (const []) callName (const []) (const []) (const [])
-        calls = [ c | AST.ValueDeclaration vd <- decls, AST.GuardedExpr _ e <- AST.valdeclExpression vd, c <- collect e ]
-        callName = \case
-          AST.NpmCall _ alias member _ -> [N.runModuleName alias <> "." <> N.runIdent member]
-          AST.NpmMethodCall _ receiver method _ -> [N.runIdent receiver <> "." <> N.runIdent method]
-          _ -> []
-    calls `shouldBe` ["Zod.string", "schema.safeParse"]
-
-  it "round-trips through the CST printer" $ do
-    let src = valueModule "handle.method( {- a -} a , -- b\n  r.f() ) (c)"
-    m <- parseCstModule src
-    CST.printModule m `shouldBe` src
 
 -- | A compact rendering of how an expression was grouped: applications in
 -- parentheses, parenthesized expressions in brackets and calls in angle

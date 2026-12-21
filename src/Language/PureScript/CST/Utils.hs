@@ -215,13 +215,6 @@ toConstraint = convertParens
       addFailure [tok1, tok2] ErrTypeInConstraint
       pure $ Constraint mempty (QualifiedName tok1 Nothing (N.ProperName "<unexpected")) []
 
--- | Builds @import npm "specifier" as Alias@, reporting a specifier that is
--- empty or cannot be decoded as Unicode text.
-toNpmImportDecl :: SourceToken -> SourceToken -> (SourceToken, PSString) -> SourceToken -> Name N.ModuleName -> Parser (NpmImportDecl ())
-toNpmImportDecl importTok npmTok (specTok, spec) asTok alias = do
-  checkNpmSpecifier specTok spec
-  pure $ NpmImportDecl () importTok npmTok specTok spec asTok alias
-
 -- | Checks the callee of a call with zero or several arguments. Supported
 -- callees are qualified names (@Alias.member(a, b)@) and a single unquoted
 -- field of a bare local variable (@value.method(a, b)@).
@@ -244,17 +237,12 @@ appLeft fn = \case
 consSeparated :: a -> (SourceToken, Separated a) -> Separated a
 consSeparated x (tok, Separated h t) = Separated x ((tok, h) : t)
 
-checkNpmSpecifier :: SourceToken -> PSString -> Parser ()
-checkNpmSpecifier specTok spec =
+-- | Reports an npm package specifier that is empty or not valid Unicode.
+checkNpmSpecifier :: (SourceToken, PSString) -> Parser (SourceToken, PSString)
+checkNpmSpecifier specifier@(tok, spec) = do
   unless (maybe False (not . Text.null) $ decodeString spec) $
-    addFailure [specTok] ErrNpmImportSpecifier
-
--- | Builds the @name from "specifier"@ part of an npm foreign import, reporting
--- a specifier that is empty or cannot be decoded as Unicode text.
-toNpmImport :: Name Ident -> SourceToken -> (SourceToken, PSString) -> Parser NpmImport
-toNpmImport name fromTok (specTok, spec) = do
-  checkNpmSpecifier specTok spec
-  pure $ NpmImport name fromTok specTok spec
+    addFailure [tok] ErrNpmImportSpecifier
+  pure specifier
 
 isConstrained :: Type a -> Bool
 isConstrained = everythingOnTypes (||) $ \case

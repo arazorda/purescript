@@ -49,8 +49,8 @@ import Language.PureScript.Docs.Types qualified as Docs
 import Language.PureScript.Errors (MultipleErrors, SimpleErrorMessage(..), errorMessage, errorMessage')
 import Language.PureScript.Externs (ExternsFile, externsFileName)
 import Language.PureScript.Make.Monad (Make, copyFile, getTimestamp, getTimestampMaybe, hashFile, makeIO, readExternsFile, readJSONFile, readTextFile, writeCborFile, writeJSONFile, writeTextFile)
-import Language.PureScript.Make.Npm (compileNpmImports, resolveNpmCalls)
-import Language.PureScript.Make.NpmCalls (Adapters(..), CallQuery, CallResult)
+import Language.PureScript.Make.Npm (CallBatch(..), CallResult, compileNpmImports, resolveNpmCalls)
+import Language.PureScript.Make.NpmCalls (Adapters(..))
 import Language.PureScript.Make.NpmSession (NpmSession)
 import Language.PureScript.Make.Cache (CacheDb, ContentHash, normaliseForCache)
 import Language.PureScript.Names (Ident(..), ModuleName, runModuleName)
@@ -119,7 +119,7 @@ data MakeActions m = MakeActions
   -- path for the file.
   , codegen :: CF.Module CF.Ann -> Docs.Module -> ExternsFile -> SupplyT m ()
   -- ^ Run the code generator for the module and write any required output files.
-  , inferNpmCalls :: ModuleName -> [Declaration] -> [CallQuery] -> m ([CallResult], T.Text)
+  , inferNpmCalls :: ModuleName -> CallBatch -> m ([CallResult], T.Text)
   -- ^ Check direct calls in the package context of the emitted module.
   , ffiCodegen :: Adapters -> [Declaration] -> CF.Module CF.Ann -> m ()
   -- ^ Check ffi and print it in the output directory.
@@ -323,11 +323,12 @@ buildActions mode session outputDir filePathMap foreigns usePrefix =
     (throwError $ errorMessage' ss $ NpmImportError "Enable npm imports with --npm-worker PATH.")
     pure
 
-  inferNpmCalls :: ModuleName -> [Declaration] -> [CallQuery] -> Make ([CallResult], T.Text)
-  inferNpmCalls _ _ [] = pure ([], T.empty)
-  inferNpmCalls mn decls queries@((ss, _, _, _) : _) = do
-    worker <- requireWorker ss
-    resolveNpmCalls session worker (outputFilename mn "") mn decls queries
+  inferNpmCalls :: ModuleName -> CallBatch -> Make ([CallResult], T.Text)
+  inferNpmCalls mn batch = case batchCalls batch of
+    [] -> pure ([], T.empty)
+    (ss, _, _, _) : _ -> do
+      worker <- requireWorker ss
+      resolveNpmCalls session worker (outputFilename mn "") mn batch
 
   ffiCodegen :: Adapters -> [Declaration] -> CF.Module CF.Ann -> Make ()
   ffiCodegen (Adapters directNames directJS) decls m = do
