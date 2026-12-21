@@ -85,8 +85,12 @@ rebuildFile file actualFile codegenTargets runOpenBuild = do
   (result, warnings) <- logPerf (labelTimespec "Rebuilding Module") $
     liftIO $ P.runMake options do
       newExterns <- P.rebuildModule makeEnv externs m
-      unless pureRebuild
-        $ updateCacheDb codegenTargets outputDirectory file actualFile moduleName
+      unless pureRebuild $
+        -- Match the CLI's RecheckNpm policy, even when replacing an older
+        -- ordinary module that already has an entry in the source cache.
+        if P.hasNpmImports m
+          then P.readCacheDb' outputDirectory >>= P.writeCacheDb' outputDirectory . M.delete moduleName
+          else updateCacheDb codegenTargets outputDirectory file actualFile moduleName
       pure newExterns
   case result of
     Left errors ->

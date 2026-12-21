@@ -1,6 +1,6 @@
 // Exercise the same socket protocol an editor uses, with the fork on PATH.
 import assert from "node:assert/strict"
-import { execFileSync, spawn } from "node:child_process"
+import { execFileSync, spawn, spawnSync } from "node:child_process"
 import { once } from "node:events"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { connect, createServer } from "node:net"
@@ -143,6 +143,7 @@ test("IDE completion, docs and definition share package resolution with rebuild 
   assert.deepEqual(await ok("complete", query({ specifier: "fixture", prefix: "read", limit: 1 })), [matches[0]])
   const saved = { file: "src/Main.purs" }
   await ok("rebuild", saved)
+  assert.equal(existsSync(file("dist/.npm-cache")), false)
   assert.match(readFileSync(file("dist/Main/foreign.js"), "utf8"), /fixture/)
   const { read } = await import(pathToFileURL(file("dist/Main/index.js")).href)
   assert.equal(read(), "Hello Ada")
@@ -200,4 +201,16 @@ test("IDE npm checking is opt-in and loading ordinary modules needs no worker", 
   assert.match(error.result[0].message, /--npm-worker/)
   await ok("rebuild", buffer("module Main where\nfoo = 42\n"))
   assert.equal(existsSync(file("workers")), false)
+})
+
+test("an IDE rebuild cannot make a later CLI build skip npm verification", async t => {
+  const { file, ok, types, write, declaration } = await fixture(t)
+  await ok("rebuild", { file: "src/Main.purs" })
+  write(types, declaration.replace("name: string", "name: number"))
+  const run = spawnSync(purs, ["compile", "--output", "dist", "--json-errors", "--npm-worker",
+    file("trace.mjs"), "Effect.purs", "src/Main.purs"], { cwd: file("."), encoding: "utf8", timeout: 30000 })
+  assert.equal(run.status, 1, run.stderr)
+  const { errors } = JSON.parse(run.stdout)
+  assert.equal(errors[0].errorCode, "NpmImportError")
+  assert.equal(errors[0].position.startLine, 6)
 })

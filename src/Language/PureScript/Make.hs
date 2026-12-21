@@ -4,6 +4,7 @@ module Language.PureScript.Make
   rebuildModule
   , rebuildModule'
   , make
+  , hasNpmImports
   , inferForeignModules
   , module Monad
   , module Actions
@@ -253,10 +254,6 @@ make ma@MakeActions{..} ms = do
   inOrderOf :: (Ord a) => [a] -> [a] -> [a]
   inOrderOf xs ys = let s = S.fromList xs in filter (`S.member` s) ys
 
-  isNpmImport (ExternDeclaration _ _ _ (Just _)) = True
-  isNpmImport NpmImportDeclaration{} = True
-  isNpmImport _ = False
-
   buildModule :: QSem -> BuildPlan -> ModuleName -> Int -> FilePath -> [CST.ParserWarning] -> Either (NEL.NonEmpty CST.ParserError) Module -> [ModuleName] -> m ()
   buildModule lock buildPlan moduleName cnt fp pwarnings mres deps = do
     result <- flip catchError (return . BuildJobFailed) $ do
@@ -295,12 +292,19 @@ make ma@MakeActions{..} ms = do
               rebuildModuleWithIndex ma env externs m (Just (idx, cnt))
             liftBase $ traceMarkerIO $ T.unpack (runModuleName moduleName) <> " end"
             return extsAndWarnings
-          let Module _ _ _ decls _ = m
-              policy = if any isNpmImport decls then RecheckNpm else CacheInputs
+          let policy = if hasNpmImports m then RecheckNpm else CacheInputs
           return $ BuildJobSucceeded policy (pwarnings' <> warnings) exts
         Nothing -> return BuildJobSkipped
 
     BuildPlan.markComplete buildPlan moduleName result
+
+-- | The ordinary source cache cannot validate external npm dependencies.
+hasNpmImports :: Module -> Bool
+hasNpmImports (Module _ _ _ decls _) = any isNpmImport decls
+  where
+  isNpmImport (ExternDeclaration _ _ _ (Just _)) = True
+  isNpmImport NpmImportDeclaration{} = True
+  isNpmImport _ = False
 
 -- | Infer the module name for a module by looking for the same filename with
 -- a .js extension.
