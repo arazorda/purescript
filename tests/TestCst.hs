@@ -33,6 +33,7 @@ spec = do
   npmForeignImportSpec
   npmImportSpec
   npmCallSpec
+  npmMethodCallSpec
 
 layoutSpec :: Spec
 layoutSpec = do
@@ -478,14 +479,115 @@ npmCallSpec = describe "npm calls" $ do
     forM_ cases $ \(src, expected) -> shapeOf src >>= (`shouldBe` expected)
 
   it "rejects unqualified calls and tuples" $ do
-    parseErrors (valueModule "f()") `shouldBe` [(CST.ErrUnqualifiedCall, CSTT.SourcePos 3 6)]
-    parseErrors (valueModule "f(a, b)") `shouldBe` [(CST.ErrUnqualifiedCall, CSTT.SourcePos 3 6)]
-    parseErrors (valueModule "M.f(a)(b, c)") `shouldBe` [(CST.ErrUnqualifiedCall, CSTT.SourcePos 3 11)]
+    parseErrors (valueModule "f()") `shouldBe` [(CST.ErrUnsupportedCall, CSTT.SourcePos 3 6)]
+    parseErrors (valueModule "f(a, b)") `shouldBe` [(CST.ErrUnsupportedCall, CSTT.SourcePos 3 6)]
+    parseErrors (valueModule "M.f(a)(b, c)") `shouldBe` [(CST.ErrUnsupportedCall, CSTT.SourcePos 3 11)]
     parseErrors (valueModule "(a, b)") `shouldBe` [(CST.ErrToken, CSTT.SourcePos 3 7)]
     map fst (parseErrors (valueModule "M.f(a,)")) `shouldBe` [CST.ErrToken]
 
   it "round-trips through the CST printer" $ do
     let src = valueModule "M.f( {- a -} a , -- b\n  M.g() ) (c)"
+    m <- parseCstModule src
+    CST.printModule m `shouldBe` src
+
+npmMethodCallSpec :: Spec
+npmMethodCallSpec = describe "method calls on local variables" $ do
+  let valueModule e = "module Example where\n\nx = " <> e <> "\n"
+      shapeOf e = do
+        decls <- parseCstDecls (valueModule e)
+        case decls of
+          [CSTT.DeclValue _ (CSTT.ValueBindingFields _ [] (CSTT.Unconditional _ (CSTT.Where body Nothing)))] ->
+            pure (exprShape body)
+          _ -> fail $ "Unexpected declarations: " <> show decls
+      astOf e = do
+        decls <- parseAstDecls (valueModule e)
+        case decls of
+          [AST.ValueDeclaration vd] | [AST.GuardedExpr [] body] <- AST.valdeclExpression vd -> pure body
+          _ -> fail $ "Unexpected declarations: " <> show decls
+      unpos = \case
+        AST.PositionedValue _ _ e -> unpos e
+        e -> e
+
+  it "parses zero and several arguments as NpmMethodCall with its span" $ do
+    let call = "handle.method(input, { strict: true })"
+    body <- astOf call
+    case unpos body of
+      AST.NpmMethodCall ss receiver method [a1, a2] -> do
+        receiver `shouldBe` N.Ident "handle"
+        method `shouldBe` N.Ident "method"
+        AST.spanStart ss `shouldBe` AST.SourcePos 3 5
+        AST.spanEnd ss `shouldBe` AST.SourcePos 3 (5 + Text.length call)
+        case (a1, unpos a2) of
+          (AST.PositionedValue argSpan _ (AST.Var _ (N.Qualified _ (N.Ident "input"))), AST.Literal _ (AST.ObjectLiteral [(key, _)])) -> do
+            AST.spanStart argSpan `shouldBe` AST.SourcePos 3 19
+            key `shouldBe` mkString "strict"
+          args -> expectationFailure $ "Unexpected arguments: " <> show args
+      other -> expectationFailure $ "Unexpected expression: " <> show other
+    emptyCall <- astOf "schema.parse ()"
+    case unpos emptyCall of
+      AST.NpmMethodCall _ receiver method [] -> (receiver, method) `shouldBe` (N.Ident "schema", N.Ident "parse")
+      other -> expectationFailure $ "Unexpected expression: " <> show other
+    keywordMethod <- astOf "promise.then(a, b)"
+    case unpos keywordMethod of
+      AST.NpmMethodCall _ receiver method [_, _] -> (receiver, method) `shouldBe` (N.Ident "promise", N.Ident "then")
+      other -> expectationFailure $ "Unexpected expression: " <> show other
+
+  it "keeps a single argument as an application of a record accessor" $ do
+    body <- astOf "schema.parse(input)"
+    case unpos body of
+      AST.App fn (AST.PositionedValue _ _ (AST.Parens arg))
+        | AST.Accessor field receiver <- unpos fn
+        , AST.Var _ (N.Qualified _ name) <- unpos receiver
+        , AST.Var _ (N.Qualified _ argName) <- unpos arg -> do
+            (field, name, argName) `shouldBe` (mkString "parse", N.Ident "schema", N.Ident "input")
+      other -> expectationFailure $ "Unexpected expression: " <> show other
+
+  it "associates method calls, record accessors and applications" $ do
+    let cases =
+          [ ("schema.parse()", "schema.parse<>")
+          , ("schema.parse(a, (b))", "schema.parse<a,[b]>")
+          , ("g schema.parse(a, b) c", "((g schema.parse<a,b>) c)")
+          , ("schema.parse(x)", "(schema.parse [x])")
+          , ("g schema.parse (x)", "((g schema.parse) [x])")
+          , ("Zod.object({ name: Zod.string() })", "(Zod.object [{..}])")
+          , ("r.a.b (x)", "(r.a.b [x])")
+          , ("f r.x", "(f r.x)")
+          ]
+    forM_ cases $ \(src, expected) -> shapeOf src >>= (`shouldBe` expected)
+
+  it "rejects other callees" $ do
+    let cases =
+          [ ("r.a.b()", 10)
+          , ("M.r.parse(a, b)", 14)
+          , ("(r).parse()", 14)
+          , ("r.\"parse\"()", 14)
+          , ("_.parse()", 12)
+          , ("r.parse(a)(b, c)", 15)
+          ]
+    forM_ cases $ \(src, col) ->
+      parseErrors (valueModule src) `shouldBe` [(CST.ErrUnsupportedCall, CSTT.SourcePos 3 col)]
+
+  it "parses method calls in do blocks" $ do
+    decls <- parseAstDecls $ Text.unlines
+      [ "module Example where"
+      , ""
+      , "import npm \"zod\" as Zod"
+      , ""
+      , "validate input = do"
+      , "  schema <- Zod.object({ name: Zod.string() })"
+      , "  _ <- schema.safeParse(input, {})"
+      , "  schema.parse(input)"
+      ]
+    let (_, collect, _, _, _) = AST.everythingOnValues (<>) (const []) callName (const []) (const []) (const [])
+        calls = [ c | AST.ValueDeclaration vd <- decls, AST.GuardedExpr _ e <- AST.valdeclExpression vd, c <- collect e ]
+        callName = \case
+          AST.NpmCall _ alias member _ -> [N.runModuleName alias <> "." <> N.runIdent member]
+          AST.NpmMethodCall _ receiver method _ -> [N.runIdent receiver <> "." <> N.runIdent method]
+          _ -> []
+    calls `shouldBe` ["Zod.string", "schema.safeParse"]
+
+  it "round-trips through the CST printer" $ do
+    let src = valueModule "handle.method( {- a -} a , -- b\n  r.f() ) (c)"
     m <- parseCstModule src
     CST.printModule m `shouldBe` src
 

@@ -58,7 +58,7 @@ data ParserErrorType
   | ErrLexeme (Maybe String) [String]
   | ErrConstraintInForeignImportSyntax
   | ErrNpmImportSpecifier
-  | ErrUnqualifiedCall
+  | ErrUnsupportedCall
   | ErrEof
   | ErrCustom String
   deriving (Show, Eq, Ord, Generic, NFData)
@@ -167,8 +167,8 @@ prettyPrintErrorMessage ParserErrorInfo {..} = case errType of
     "Constraints are not allowed in foreign imports. Omit the constraint instead and update the foreign module accordingly."
   ErrNpmImportSpecifier ->
     "Expected a non-empty npm package specifier made of valid Unicode, such as \"nanoid\""
-  ErrUnqualifiedCall ->
-    "Calls with zero or several comma-separated arguments are only supported on a qualified name, such as Alias.member() or Alias.member(a, b)"
+  ErrUnsupportedCall ->
+    "Calls with zero or several comma-separated arguments are only supported on a qualified name, such as Alias.member() or Alias.member(a, b), or on a method of a local variable, such as value.method() or value.method(a, b)"
   ErrToken
     | SourceToken _ (TokLeftArrow _) : _ <- errToks ->
         "Unexpected \"<-\" in expression, perhaps due to a missing 'do' or 'ado' keyword"

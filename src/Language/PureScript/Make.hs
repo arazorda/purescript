@@ -51,7 +51,7 @@ import Language.PureScript.Make.BuildPlan qualified as BuildPlan
 import Language.PureScript.Make.Cache qualified as Cache
 import Language.PureScript.Make.Actions as Actions
 import Language.PureScript.Make.Monad as Monad
-import Language.PureScript.Make.NpmCalls (Adapters(..), lowerCalls, privateCalls, restoreCallNames, specializeCalls)
+import Language.PureScript.Make.NpmCalls (Adapters(..), filterCallWarnings, linkCalls, lowerCalls, restoreCallNames, specializeCalls)
 import Language.PureScript.CoreFn qualified as CF
 import System.Directory (doesFileExist)
 import System.FilePath (replaceExtension)
@@ -91,15 +91,15 @@ rebuildModuleWithIndex
   -> m ExternsFile
 rebuildModuleWithIndex MakeActions{..} exEnv externs m@(Module _ _ moduleName _ _) moduleIndex = do
   progress $ CompilingModule moduleName moduleIndex
-  (lowered, calls) <- lowerCalls m
+  (lowered, candidates) <- lowerCalls m
   let env = foldl' (flip applyExternsFileToEnvironment) initEnvironment externs
       withPrim = importPrim lowered
   lint withPrim
 
   ((Module ss coms _ elaborated exps, env', adapters), nextVar) <- runSupplyT 0 $ do
     (raw, (exEnv', usedImports)) <- runStateT (desugar externs withPrim) (exEnv, mempty)
+    (desugared, calls, bound) <- linkCalls candidates lowered raw
     let modulesExports = (\(_, _, exports) -> exports) <$> exEnv'
-        desugared = privateCalls calls raw
         check modl = rethrow (restoreCallNames calls) $
           runStateT (typeCheckModule modulesExports modl) (emptyCheckState env)
     -- Resolve overloads from the arguments alone. The probe uses unrelated
@@ -108,8 +108,8 @@ rebuildModuleWithIndex MakeActions{..} exEnv externs m@(Module _ _ moduleName _ 
       then pure (desugared, Adapters S.empty T.empty, M.empty)
       else do
         (probe, _) <- censor (const mempty) (check desugared)
-        lift $ specializeCalls env (inferNpmCalls moduleName) calls desugared probe
-    (checked, CheckState{..}) <- check resolved
+        lift $ specializeCalls env (inferNpmCalls moduleName) calls bound desugared probe
+    (checked, CheckState{..}) <- censor (filterCallWarnings calls) (check resolved)
     let usedImports' = foldl' (flip $ \(fromModuleName, newtypeCtorName) ->
           M.alter (Just . (fmap DctorName newtypeCtorName :) . fold) fromModuleName) (M.unionWith (<>) usedImports supportImports) checkConstructorImportsForCoercible
     -- Imports cannot be linted before type checking because we need to
@@ -140,7 +140,7 @@ rebuildModuleWithIndex MakeActions{..} exEnv externs m@(Module _ _ moduleName _ 
   -- 2. We do not want to perform any extra work generating docs unless the
   -- user has asked for docs to be generated.
   let docsInput = case lowered of
-        Module pos cs mn ds Nothing | not (null calls) -> Module pos cs mn ds exps
+        Module pos cs mn ds Nothing | not (null candidates) -> Module pos cs mn ds exps
         _ -> lowered
       docs = case Docs.convertModule externs exEnv env' docsInput of
                Left errs -> internalError $

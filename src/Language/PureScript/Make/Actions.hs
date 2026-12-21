@@ -285,7 +285,7 @@ buildMakeActions outputDir filePathMap foreigns usePrefix =
   inferNpmCalls _ _ [] = pure ([], T.empty)
   inferNpmCalls mn decls queries@((ss, _, _, _) : _) = do
     worker <- requireWorker ss
-    resolveNpmCalls worker (outputFilename mn "") decls queries
+    resolveNpmCalls worker (outputFilename mn "") mn decls queries
 
   ffiCodegen :: Adapters -> [Declaration] -> CF.Module CF.Ann -> Make ()
   ffiCodegen (Adapters directNames directJS) decls m = do

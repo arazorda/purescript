@@ -222,13 +222,15 @@ toNpmImportDecl importTok npmTok (specTok, spec) asTok alias = do
   checkNpmSpecifier specTok spec
   pure $ NpmImportDecl () importTok npmTok specTok spec asTok alias
 
--- | Builds a call with zero or at least two arguments. Only a qualified
--- member, such as @Alias.member@, can be called this way.
+-- | Checks the callee of a call with zero or several arguments. Supported
+-- callees are qualified names (@Alias.member(a, b)@) and a single unquoted
+-- field of a bare local variable (@value.method(a, b)@).
 toExprCall :: Expr () -> Delimited (Expr ()) -> Parser (Expr ())
 toExprCall callee args = do
   case callee of
     ExprIdent _ (QualifiedName _ (Just _) _) -> pure ()
-    _ -> addFailure [wrpOpen args] ErrUnqualifiedCall
+    ExprRecordAccessor _ (RecordAccessor (ExprIdent _ (QualifiedName _ Nothing _)) _ (Separated (Label (SourceToken _ (TokLowerName [] _)) _) [])) -> pure ()
+    _ -> addFailure [wrpOpen args] ErrUnsupportedCall
   pure $ ExprCall () callee args
 
 -- | Applies a function to an argument whose left spine of applications was

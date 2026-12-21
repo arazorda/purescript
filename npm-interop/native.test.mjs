@@ -316,7 +316,7 @@ import npm "marked" as Marked
 render :: { async :: Boolean } -> Effect (JSUnion String (Promise String))
 render opts = do
   input <- Marked.parse("ok", { async: false })
-  Marked.parse((input :: String), opts)
+  Marked.parse(input, opts)
 `)
   assert.deepEqual(compile(["Options.purs", support]), [])
   const { render } = await load("Options")
@@ -324,4 +324,214 @@ render opts = do
   const promise = render({ async: true })()
   assert.ok(promise instanceof Promise)
   assert.equal(await promise, "<p>ok</p>\n")
+})
+
+test("Zod schemas stay local and parse into real PureScript records", async t => {
+  const { cwd, write, compile, load } = workspace(t)
+  const schema = join(root, "native", "Schema.purs")
+  write("Names.purs", `module Names where
+import Prelude (bind, pure)
+import Effect (Effect)
+import Schema (validate)
+readName :: String -> Effect String
+readName name = do
+  person <- validate { name }
+  pure person.name
+`)
+  assert.deepEqual(compile([schema, "Names.purs"], true, ["--codegen", "js,docs"]), [])
+  const { validate, validateBound } = await load("Schema")
+  assert.deepEqual(validate({ name: "Ada" })(), { name: "Ada" })
+  const bad = validate({ name: false })
+  assert.throws(bad, /string/i)
+  assert.deepEqual(validateBound({ name: "Grace", active: true })(), { name: "Grace", active: true })
+  assert.equal((await load("Names")).readName("Lin")(), "Lin")
+  assert.doesNotMatch(readFileSync(join(cwd, "output", "Schema", "docs.json"), "utf8"), /\$NpmRef|\$npmCall/)
+})
+
+test("Zod output is inferred even without a result annotation", async t => {
+  const { write, compile, load } = workspace(t)
+  write("InferredSchema.purs", `module InferredSchema where
+import Prelude (bind)
+import Effect (Effect)
+import npm "zod" as Zod
+parse input = do
+  schema <- Zod.object({ name: Zod.string(), count: Zod.number() })
+  schema.parse((input :: { name :: String, count :: Number }))
+`)
+  write("UseSchema.purs", `module UseSchema where
+import Effect (Effect)
+import InferredSchema as S
+example :: Effect { name :: String, count :: Number }
+example = S.parse { name: "Ada", count: 2.5 }
+`)
+  assert.deepEqual(compile(["InferredSchema.purs", "UseSchema.purs"]), [])
+  assert.deepEqual((await load("UseSchema")).example(), { name: "Ada", count: 2.5 })
+  write("UseSchema.purs", `module UseSchema where
+import Effect (Effect)
+import InferredSchema as S
+bad :: Effect { name :: Boolean, count :: Number }
+bad = S.parse { name: "Ada", count: 2.5 }
+`)
+  const [error] = compile(["InferredSchema.purs", "UseSchema.purs"])
+  assert.equal(error.errorCode, "TypesDoNotUnify")
+})
+
+function statefulPackage({ cwd, write }) {
+  mkdirSync(join(cwd, "node_modules", "stateful"), { recursive: true })
+  write("node_modules/stateful/package.json", JSON.stringify({
+    name: "stateful", type: "module", types: "./index.d.ts", main: "./index.js"
+  }))
+  write("node_modules/stateful/index.d.ts", `
+    declare class Counter {
+      add(x: number, y: number): number
+      peek(): number
+      label(text: string): string
+    }
+    export function create(start: number): Counter
+    export function read(counter: Counter): number
+    export function calls(): number
+    export function profile(): { details: { name: string } }
+    export function mutate(profile: { details: { name: string } }): string
+    export function sequence(values: { last: Counter, first: Counter }): string
+  `)
+  write("node_modules/stateful/index.js", `
+    let builds = 0
+    class Counter {
+      constructor(n) { this.n = n; builds++ }
+      add(x, y) { this.n += x + y; return this.n }
+      peek() { return this.n }
+      label(text) { return text + this.n }
+    }
+    export const create = start => new Counter(start)
+    export const read = counter => counter.peek()
+    export const calls = () => builds
+    export const profile = () => ({ details: { name: "original" }, secret: 42 })
+    export const mutate = value => { value.details.name = "changed"; return value.details.name }
+    export const sequence = ({ last, first }) => last.peek() + "," + first.peek()
+  `)
+}
+
+test("references preserve this, bind once, and never evaluate during module loading", async t => {
+  const ws = workspace(t)
+  statefulPackage(ws)
+  ws.write("Stateful.purs", `module Stateful where
+import Effect (Effect)
+import Prelude (bind)
+import npm "stateful" as Lib
+calls :: Effect Number
+calls = Lib.calls()
+run :: Number -> Effect String
+run start = do
+  counter <- Lib.create(start)
+  _ <- counter.add(2, 3)
+  counter.label("value=")
+peek :: Effect Number
+peek = do
+  counter <- Lib.create(7)
+  counter.peek()
+read :: Effect Number
+read = do
+  counter <- Lib.create(8)
+  Lib.read(counter)
+nested :: Effect Number
+nested = Lib.read(Lib.create(9))
+`)
+  assert.deepEqual(ws.compile("Stateful.purs"), [])
+  const api = await ws.load("Stateful")
+  const run = api.run(10)
+  assert.equal(api.calls(), 0)
+  assert.equal(run(), "value=15")
+  assert.equal(api.calls(), 1)
+  assert.equal(run(), "value=15")
+  assert.equal(api.peek(), 7)
+  assert.equal(api.read(), 8)
+  assert.equal(api.nested(), 9)
+  assert.equal(api.calls(), 5)
+})
+
+test("ordinary record applications survive alongside methods with the same receiver name", async t => {
+  const ws = workspace(t)
+  statefulPackage(ws)
+  ws.write("Shadow.purs", `module Shadow where
+import Prelude (bind)
+import Effect (Effect)
+import npm "stateful" as Lib
+plain :: { label :: String -> String } -> String
+plain schema = schema.label("ordinary")
+method :: Effect String
+method = do
+  schema <- Lib.create(7)
+  schema.label("value=")
+`)
+  assert.deepEqual(ws.compile("Shadow.purs"), [])
+  const api = await ws.load("Shadow")
+  assert.equal(api.plain({ label: s => s.toUpperCase() }), "ORDINARY")
+  assert.equal(api.method(), "value=7")
+})
+
+test("a method mismatch points to the method, even with multiple dependent calls", t => {
+  const ws = workspace(t)
+  statefulPackage(ws)
+  for (const call of ["counter.label(1)", "counter.missing()"]) {
+    ws.write("BadMethod.purs", `module BadMethod where
+import Prelude (bind)
+import Effect (Effect)
+import npm "stateful" as Lib
+bad :: Effect String
+bad = do
+  counter <- Lib.create(0)
+  ${call}
+`)
+    const [error] = ws.compile("BadMethod.purs")
+    assert.equal(error.errorCode, "NpmImportError")
+    assert.equal(error.position.startLine, 8)
+    assert.match(error.message, /label|missing|TS23/)
+  }
+})
+
+test("an opaque class cannot escape in an exported type", t => {
+  const ws = workspace(t)
+  statefulPackage(ws)
+  ws.write("Leak.purs", `module Leak where
+import Effect (Effect)
+import npm "stateful" as Lib
+leak = Lib.create(1)
+`)
+  const [error] = ws.compile("Leak.purs")
+  assert.equal(error.errorCode, "NpmImportError")
+  assert.match(error.message, /opaque|module.local/i)
+  assert.doesNotMatch(error.message, /\$NpmRef/)
+})
+
+test("nested effects run once each in source order, even for unsorted keys", async t => {
+  const ws = workspace(t)
+  statefulPackage(ws)
+  ws.write("Ordered.purs", `module Ordered where
+import Effect (Effect)
+import npm "stateful" as Lib
+ordered :: Effect String
+ordered = Lib.sequence({ last: Lib.create(Lib.calls()), first: Lib.create(Lib.calls()) })
+`)
+  assert.deepEqual(ws.compile("Ordered.purs"), [])
+  const { ordered } = await ws.load("Ordered")
+  assert.equal(ordered(), "0,1")
+  assert.equal(ordered(), "2,3")
+})
+
+test("passing an inferred record back to npm keeps PureScript data immutable", async t => {
+  const ws = workspace(t)
+  statefulPackage(ws)
+  ws.write("Copy.purs", `module Copy where
+import Prelude (bind, pure)
+import Effect (Effect)
+import npm "stateful" as Lib
+check :: Effect { details :: { name :: String } }
+check = do
+  person <- Lib.profile()
+  _ <- Lib.mutate(person)
+  pure person
+`)
+  assert.deepEqual(ws.compile("Copy.purs"), [])
+  const { check } = await ws.load("Copy")
+  assert.deepEqual(check(), { details: { name: "original" } })
 })

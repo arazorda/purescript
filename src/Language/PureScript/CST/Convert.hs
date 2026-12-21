@@ -351,6 +351,8 @@ convertExpr fileName = go
       positioned ann $ case a of
         ExprIdent _ (QualifiedName _ (Just alias) member) ->
           AST.NpmCall (fst ann) alias (ident member) args
+        ExprRecordAccessor _ (RecordAccessor (ExprIdent _ (QualifiedName _ Nothing receiver)) _ (Separated (Label (SourceToken _ (TokLowerName [] method)) _) [])) ->
+          AST.NpmMethodCall (fst ann) (ident receiver) (N.Ident method) args
         -- The parser rejects other callees; keep a well-formed AST regardless.
         _ -> foldl' AST.App (go a) args
     expr@(ExprVisibleTypeApp _ a _ b) -> do

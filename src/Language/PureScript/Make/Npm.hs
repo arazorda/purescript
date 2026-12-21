@@ -23,14 +23,25 @@
 --
 -- are answered by @{ js: string }@. Calls
 --
--- > { directory: string, calls: [{ specifier: string, name: string, args: Arg[] }] }
+-- > { directory: string, references: true, calls: Call[] }
+-- > Call = { specifier: string, name: string, args: Arg[] }
+-- >      | { receiver: number, name: string, args: Arg[] }
 -- > Arg = "Int" | "Number" | "String" | "Boolean"
 -- >     | { literal: boolean | string | number }
 -- >     | { record: { [key: string]: Arg } }
+-- >     | { ref: number } | { invoke: number }
 --
 -- are answered by @{ js: string, results: Result[] }@ in request order, where
 --
--- > Result = "String" | "Number" | "Boolean" | { promise: Result } | { union: [Result, Result] }
+-- > Result = "String" | "Number" | "Boolean" | { promise: Result }
+-- >        | { union: [Result, Result] } | { record: { [key: string]: Result } }
+-- >        | { opaque: number }
+--
+-- A @ref@ passes the value an earlier call returned, an @invoke@ passes an
+-- earlier call's effect, run once when the enclosing call runs, and a
+-- @receiver@ calls a method of an earlier call's value. They refer to calls
+-- by their zero-based index, which must be smaller than the referring call's.
+-- An @opaque@ result appears only at the top level and names its own call.
 --
 -- The call adapters are exported as @$npmCall0@, @$npmCall1@, ... Contract
 -- failures are reported as @{ errors: [{ index: number, message: string }] }@,
@@ -50,9 +61,11 @@ import Control.Monad.IO.Class (MonadIO(..))
 import Data.Aeson ((.=), (.:), (.:?))
 import Data.Aeson qualified as A
 import Data.Aeson.Key qualified as Key
+import Data.Aeson.KeyMap qualified as KM
 import Data.Aeson.Types qualified as Aeson
 import Data.ByteString qualified as B
 import Data.ByteString.Lazy qualified as BL
+import Data.Char (isDigit)
 import Data.Either (partitionEithers)
 import Data.List.NonEmpty (NonEmpty(..))
 import Data.Maybe (mapMaybe)
@@ -67,14 +80,15 @@ import Language.PureScript.Constants.Prim qualified as C
 import Language.PureScript.Errors (ErrorMessage(..), ErrorMessageHint(..), MultipleErrors(..), SimpleErrorMessage(..), positionedError)
 import Language.PureScript.Label (Label(..))
 import Language.PureScript.Make.Monad (Make)
-import Language.PureScript.Names (Ident, ModuleName(..), ProperName(..), ProperNameType(..), Qualified(..), QualifiedBy(..), runIdent)
-import Language.PureScript.PSString (decodeString)
+import Language.PureScript.Names (Ident(..), ModuleName(..), ProperName(..), ProperNameType(..), Qualified(..), QualifiedBy(..), runIdent)
+import Language.PureScript.PSString (decodeString, mkString)
 import Language.PureScript.Pretty.Types (prettyPrintType)
 import Language.PureScript.Types (RowListItem(..), SourceType, Type(..), everythingOnTypes, getAnnForType, isREmpty, rowToList)
 import System.Directory (makeAbsolute)
 import System.Exit (ExitCode(..))
 import System.IO (hClose, hSetBinaryMode)
 import System.Process (CreateProcess(..), StdStream(..), proc, waitForProcess, withCreateProcess)
+import Text.Read (readMaybe)
 
 -- | A primitive type supported at the npm boundary.
 data NpmPrimitive = NpmInt | NpmNumber | NpmString | NpmBoolean
@@ -96,6 +110,10 @@ data NpmArg
   = ArgPrimitive NpmPrimitive
   | ArgLiteral A.Value
   | ArgRecord [(Text, NpmArg)]
+  -- | The value returned by an earlier call, by its index in the batch.
+  | ArgRef Int
+  -- | The effect of an earlier call, run once when the enclosing call runs.
+  | ArgInvoke Int
   deriving (Show, Eq)
 
 -- | The result type of a direct npm call, as reported by the worker.
@@ -103,16 +121,33 @@ data NpmResult
   = ResultPrimitive NpmPrimitive
   | ResultPromise NpmResult
   | ResultUnion NpmResult NpmResult
+  | ResultRecord [(Text, NpmResult)]
+  -- | A module-private opaque value, named by its own call's index.
+  | ResultOpaque Int
   deriving (Show, Eq)
 
 -- | Explicit imports alone can be checked after PureScript type checking.
 compileNpmImports :: FilePath -> FilePath -> [Declaration] -> Make Text
-compileNpmImports worker outputDir decls = snd <$> resolveNpmCalls worker outputDir decls []
+compileNpmImports worker outputDir decls =
+  -- Without calls there are no opaque results, so the module name is unused.
+  snd <$> resolveNpmCalls worker outputDir (ModuleName "") decls []
 
 -- | Send one batch per module, including any declared signatures. Results
 -- are the pure return types in call order and the complete ESM adapter.
-resolveNpmCalls :: FilePath -> FilePath -> [Declaration] -> [(SourceSpan, Text, Ident, [Expr])] -> Make ([SourceType], Text)
-resolveNpmCalls worker outputDir decls calls = do
+--
+-- A call with an empty specifier is a method call, whose first argument is
+-- its receiver. Arguments may contain @$npmRef<i>@ and @$npmInvoke<i>@
+-- variables, which stand for the value and the effect of earlier call @i@.
+-- An opaque result of call @i@ becomes the type @$NpmRef<i>@ of the given
+-- module.
+resolveNpmCalls
+  :: FilePath
+  -> FilePath
+  -> ModuleName
+  -> [Declaration]
+  -> [(SourceSpan, Text, Ident, [Expr])]
+  -> Make ([SourceType], Text)
+resolveNpmCalls worker outputDir moduleName decls calls = do
   imports <- either throwError pure (collectNpmImports decls)
   encoded <- either (throwError . MultipleErrors) pure (collectNpmCalls calls)
   case map npmSpan imports <> map callSpan calls of
@@ -123,11 +158,11 @@ resolveNpmCalls worker outputDir decls calls = do
       outcome <- invokeWorker worker everySpan (encodeNpmRequest directory imports encoded) $ \o -> do
         js <- o .: "js"
         results <- if null calls then pure [] else o .: "results"
-        (js,) <$> traverse parseResult results
+        (js,) <$> traverse (uncurry parseResult) (zip [0 ..] results)
       case outcome of
         Right (js, results)
           | length results == length calls ->
-              pure (zipWith resultType (map callSpan calls) results, js)
+              pure (zipWith (resultType moduleName) (map callSpan calls) results, js)
           | otherwise ->
               throwError . spannedError everySpan $
                 "The npm import checker returned " <> T.pack (show (length results))
@@ -240,8 +275,11 @@ importError ss ident msg =
 
 callError :: SourceSpan -> Text -> Ident -> Text -> ErrorMessage
 callError ss specifier name msg =
-  ErrorMessage [positionedError ss] . NpmImportError $
-    "In the call to " <> runIdent name <> " from \"" <> specifier <> "\":\n" <> msg
+  ErrorMessage [positionedError ss] . NpmImportError $ target <> ":\n" <> msg
+  where
+  target
+    | T.null specifier = "In the call to the method " <> runIdent name
+    | otherwise = "In the call to " <> runIdent name <> " from \"" <> specifier <> "\""
 
 invalidExportName :: Ident -> Bool
 invalidExportName = T.any (== '\'') . runIdent
@@ -290,33 +328,51 @@ npmImportSignature declSpan = go []
 -- | Collect the arguments of every call, or explain every unsupported one.
 collectNpmCalls :: [(SourceSpan, Text, Ident, [Expr])] -> Either [ErrorMessage] [A.Value]
 collectNpmCalls calls =
-  case partitionEithers (map collectCall calls) of
+  case partitionEithers (zipWith collectCall [0 ..] calls) of
     ([], encoded) -> Right encoded
     (errs, _) -> Left (concat errs)
   where
-  collectCall (ss, specifier, name, args) =
+  collectCall index (ss, specifier, name, args) =
     let nameErrors = [ callError ss specifier name (invalidExportNameMessage name) | invalidExportName name ]
-        (argErrors, encodedArgs) = partitionEithers (map (npmArgument ss) args)
-    in case nameErrors <> [ callError s specifier name msg | (s, msg) <- argErrors ] of
-      [] -> Right $ A.object
-        [ "specifier" .= specifier
-        , "name" .= runIdent name
+        (targetErrors, target, ordinary) = callTarget index ss specifier args
+        (argErrors, encodedArgs) = partitionEithers (map (npmArgument index ss) ordinary)
+    in case nameErrors <> [ callError s specifier name msg | (s, msg) <- targetErrors <> argErrors ] of
+      [] -> Right . A.object $ target <>
+        [ "name" .= runIdent name
         , "args" .= map encodeArg encodedArgs
         ]
       errs -> Left errs
+
+  -- A method call (empty specifier) takes its receiver as the first
+  -- argument, which must be the value of an earlier call.
+  callTarget :: Int -> SourceSpan -> Text -> [Expr] -> ([(SourceSpan, Text)], [Aeson.Pair], [Expr])
+  callTarget index ss specifier args
+    | T.null specifier = case args of
+        receiver : rest -> case npmArgument index ss receiver of
+          Right (ArgRef i) -> ([], ["receiver" .= i], rest)
+          Left err -> ([err], [], rest)
+          Right _ -> ([(ss, "The receiver of a method call must be a value returned by an earlier npm call.")], [], rest)
+        [] -> ([(ss, "A method call has no receiver.")], [], [])
+    | otherwise = ([], ["specifier" .= specifier], args)
 
 -- | Describe a type-checked argument. Inline primitive literals and record
 -- literals are preserved, recursively. Other expressions are described by
 -- their inferred type, recovering the types of record literal fields from the
 -- inferred record type where the field expression itself is not annotated.
-npmArgument :: SourceSpan -> Expr -> Either (SourceSpan, Text) NpmArg
-npmArgument = go Nothing
+--
+-- The variables @$npmRef<i>@ and @$npmInvoke<i>@ stand for the value and the
+-- effect of earlier call @i@ of the batch, whose index must be smaller than
+-- the given index of the current call.
+npmArgument :: Int -> SourceSpan -> Expr -> Either (SourceSpan, Text) NpmArg
+npmArgument current = go Nothing
   where
   go :: Maybe SourceType -> SourceSpan -> Expr -> Either (SourceSpan, Text) NpmArg
   go known ss = \case
     PositionedValue ss' _ e -> go known (preferSpan ss' ss) e
     TypedValue _ e ty -> go (preferType known ty) ss e
     Parens e -> go known ss e
+    Var ss' (Qualified _ (Ident name)) | Just arg <- referenceMarker name ->
+      reference (preferSpan ss' ss) arg
     Literal ss' lit -> literal known (preferSpan ss' ss) lit
     _ -> case known of
       Just ty -> typeArgument ss ty
@@ -337,6 +393,21 @@ npmArgument = go Nothing
     key <- labelText ss (Label label)
     value <- go (known >>= recordFieldType (Label label)) ss e
     pure (key, value)
+
+  reference ss arg = case arg of
+    ArgRef i | i < current -> Right arg
+    ArgInvoke i | i < current -> Right arg
+    _ -> Left (ss, "This argument refers to an npm call that is not evaluated before call " <> T.pack (show current) <> ".")
+
+-- | Recognize @$npmRef<i>@ and @$npmInvoke<i>@.
+referenceMarker :: Text -> Maybe NpmArg
+referenceMarker name =
+  ArgRef <$> (T.stripPrefix "$npmRef" name >>= decimal)
+    <|> ArgInvoke <$> (T.stripPrefix "$npmInvoke" name >>= decimal)
+  where
+  decimal digits
+    | not (T.null digits), T.all isDigit digits = readMaybe (T.unpack digits)
+    | otherwise = Nothing
 
 -- | Describe an argument by its inferred type.
 typeArgument :: SourceSpan -> SourceType -> Either (SourceSpan, Text) NpmArg
@@ -400,30 +471,50 @@ encodeArg = \case
   ArgLiteral value -> A.object ["literal" .= value]
   ArgRecord fields -> A.object
     ["record" .= A.object [ Key.fromText key .= encodeArg value | (key, value) <- fields ]]
+  ArgRef i -> A.object ["ref" .= i]
+  ArgInvoke i -> A.object ["invoke" .= i]
 
-parseResult :: A.Value -> Aeson.Parser NpmResult
-parseResult = \case
-  A.String "String" -> pure (ResultPrimitive NpmString)
-  A.String "Number" -> pure (ResultPrimitive NpmNumber)
-  A.String "Boolean" -> pure (ResultPrimitive NpmBoolean)
-  A.Object o -> do
-    promise <- o .:? "promise"
-    union <- o .:? "union"
-    case (promise, union :: Maybe [A.Value]) of
-      (Just inner, Nothing) -> ResultPromise <$> parseResult inner
-      (Nothing, Just [a, b]) -> ResultUnion <$> parseResult a <*> parseResult b
-      _ -> fail "expected a result of the form {promise: Result} or {union: [Result, Result]}"
-  other -> fail $ "unsupported result " <> show other
+-- | Decode the result of the call with the given index. Only the top level
+-- may be opaque, and it must name its own call.
+parseResult :: Int -> A.Value -> Aeson.Parser NpmResult
+parseResult own = \case
+  A.Object o | [("opaque", value)] <- KM.toList o -> do
+    i <- A.parseJSON value
+    if i == own
+      then pure (ResultOpaque i)
+      else fail $ "the opaque result of call " <> show own <> " names call " <> show i
+  value -> parseData value
+  where
+  parseData :: A.Value -> Aeson.Parser NpmResult
+  parseData = \case
+    A.String "String" -> pure (ResultPrimitive NpmString)
+    A.String "Number" -> pure (ResultPrimitive NpmNumber)
+    A.String "Boolean" -> pure (ResultPrimitive NpmBoolean)
+    A.Object o -> case KM.toList o of
+      [("promise", inner)] -> ResultPromise <$> parseData inner
+      [("union", members)] -> A.parseJSON members >>= \case
+        [a, b] -> ResultUnion <$> parseData a <*> parseData b
+        _ -> fail "expected a union of exactly two results"
+      [("record", A.Object fields)] ->
+        ResultRecord <$> traverse (\(key, field) -> (Key.toText key,) <$> parseData field) (KM.toList fields)
+      _ -> fail $ "unsupported result " <> show (A.Object o)
+    other -> fail $ "unsupported result " <> show other
 
 -- | The PureScript type of a call result, annotated with the call's span.
-resultType :: SourceSpan -> NpmResult -> SourceType
-resultType ss = go
+-- Opaque results are the types @$NpmRef<i>@ of the given module.
+resultType :: ModuleName -> SourceSpan -> NpmResult -> SourceType
+resultType moduleName ss = go
   where
   ann = (ss, [])
   go = \case
     ResultPrimitive p -> TypeConstructor ann (primitiveConstructor p)
     ResultPromise r -> TypeApp ann (TypeConstructor ann npmPromiseType) (go r)
     ResultUnion a b -> TypeApp ann (TypeApp ann (TypeConstructor ann npmUnionType) (go a)) (go b)
+    ResultRecord fields ->
+      TypeApp ann (TypeConstructor ann C.Record) $
+        foldr (\(key, r) row -> RCons ann (Label (mkString key)) (go r) row) (REmpty ann) fields
+    ResultOpaque i ->
+      TypeConstructor ann . Qualified (ByModuleName moduleName) . ProperName $ "$NpmRef" <> T.pack (show i)
 
 primitiveType :: SourceType -> Maybe NpmPrimitive
 primitiveType ty = case stripType ty of
@@ -480,6 +571,7 @@ encodeNpmRequest directory imports calls = A.encode $ A.object $
   ["directory" .= directory]
     <> ["imports" .= map encodeImport imports | not (null imports)]
     <> ["calls" .= calls | not (null calls)]
+    <> ["references" .= True | not (null calls)]
   where
   encodeImport i = A.object
     [ "specifier" .= i.npmSpecifier

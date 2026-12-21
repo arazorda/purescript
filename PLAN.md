@@ -17,9 +17,9 @@ makeId = nanoid 10
 
 ## Current status and how to run it
 
-**Milestones 1 and 2 pass locally.** The latest run passed 1,342 Haskell examples, 26 TypeScript and worker tests, and 18 native integration tests. Milestone 3 starts with opaque TypeScript references.
+**Milestones 1 through 3 pass locally.** The latest run passed 1,348 Haskell examples, 37 TypeScript and worker tests, and 26 native integration tests. Milestone 4 covers callbacks and incremental builds.
 
-The compiler supports [checked imports](npm-interop/native/Example.purs) and [direct calls](npm-interop/native/Direct.purs). A direct call asks TypeScript to infer its result from the arguments. It needs no companion JS file or PureScript foreign signature.
+The compiler supports [checked imports](npm-interop/native/Example.purs), [direct calls](npm-interop/native/Direct.purs) and [methods on opaque results](npm-interop/native/Schema.purs). A direct call asks TypeScript to infer its result from the arguments. It needs no companion JS file or PureScript foreign signature.
 
 ```purescript
 module Direct where
@@ -39,6 +39,23 @@ renderWith flag input = Marked.parse(input, { async: flag })
 ```
 
 The result depends on the installed package declarations. With the pinned `marked` version, omitting the options also gives the union. A runtime flag can take either value, so declaring `renderWith` to return just `Effect String` is a type error.
+
+You can now bind the result of an npm call in a `do` block and use its TypeScript methods without writing a PureScript declaration for the object. This example uses the pinned Zod 4 package.
+
+```purescript
+module Schema (validate) where
+
+import Prelude (bind)
+import Effect (Effect)
+import npm "zod" as Zod
+
+validate :: { name :: String } -> Effect { name :: String }
+validate input = do
+  schema <- Zod.object({ name: Zod.string() })
+  schema.parse(input)
+```
+
+Here `schema` retains its exact Zod type in the checker. PureScript sees a private type for that value and a normal record for the result of `parse`. No support module is needed for this example. A mismatched result annotation fails during compilation. Zod still checks the input at runtime and can throw a `ZodError` when the effect runs.
 
 ### Build and test
 
@@ -61,12 +78,14 @@ stack test --fast
 
 The [native tests](npm-interop/native.test.mjs) fetch Effect and Prelude using Spago. They compile and execute real packages and change installed declarations between builds. To use a specific compiler, set `PURS` to its absolute path.
 
-To run the direct call example with this checkout, first run the native tests so the demo dependencies are available. Then run these commands from the repository root.
+To run the direct call and Zod examples with this checkout, first run the native tests so the demo dependencies are available. Then run these commands from the repository root.
 
 ```sh
 cd npm-interop
-stack exec -- purs compile native/Direct.purs support/JS/Npm.purs 'demo/.spago/p/*/src/**/*.purs' --npm-worker "$PWD/worker.ts"
+stack exec -- purs compile native/Direct.purs native/Schema.purs support/JS/Npm.purs 'demo/.spago/p/*/src/**/*.purs' --npm-worker "$PWD/worker.ts"
 node --input-type=module -e 'import { render } from "./output/Direct/index.js"; console.log(render("# Hello")())'
+node --input-type=module -e 'import { validate } from "./output/Schema/index.js"; console.log(validate({ name: "Ada" })())'
+cd ..
 ```
 
 In your project, install the npm packages and compile your sources with the fork. Include the [support module](npm-interop/support/JS/Npm.purs) for promises and unions. Its two opaque types have nominal roles and preserve the JavaScript value unchanged. If you leave a result unannotated, bring the relevant modules into the dependency graph with `import Effect (Effect)` and, when needed, `import JS.Npm (JSUnion, Promise)`.
@@ -98,22 +117,19 @@ The older [stock compiler demo](npm-interop/demo.ts) still works with `npm --pre
 4. [x] [Check the module again](src/Language/PureScript/Make.hs) using concrete signatures that wrap each inferred result in `Effect`. Emit only the final types. Modules without direct calls use the usual single type check. Modules without npm usage never start the worker.
 5. [x] Test the overloads above, omitted options, excess fields, wrong arity, missing input types, inferred exports across modules, mixed FFI and declaration upgrades.
 
-**Limits.** This version handles named functions, primitive inputs and closed records. Adapters rebuild records from their known fields, so excess-property checking also applies to record variables. Results may be primitives, promises or unions of two supported alternatives. The support module supplies no promise runner or union decoder. Annotate unresolved inputs, for example `(input :: String)`. A call whose inputs depend on another unresolved npm result may need an intermediate annotation, as in this [tested example](npm-interop/native.test.mjs).
+**Limits.** Inputs include primitives and closed records. Adapters rebuild records from known fields, so excess-property checking also applies to record variables. The [support module](npm-interop/support/JS/Npm.purs) supplies opaque promise and union types without a promise runner or union decoder. Annotate unconstrained PureScript inputs, for example `(input :: String)`. The compiler rechecks npm-dependent modules on every build to pick up declaration changes. The IDE import editor manages ordinary imports up to the first npm import. Keep npm imports last if you use that editor.
 
-```purescript
-render :: { async :: Boolean } -> Effect (JSUnion String (Promise String))
-render opts = do
-  input <- Marked.parse("ok", { async: false })
-  Marked.parse((input :: String), opts)
-```
+## Third milestone — keep complex types in TypeScript
 
-This example also needs `import Prelude (bind)` for `do` notation. The compiler rechecks modules with npm calls on every build so declaration changes take effect immediately. The IDE import editor currently manages ordinary imports only up to the first npm import. Keep npm imports last if you use that editor.
+1. [x] **Link locally bound calls.** In a `do` block, bind the result to a simple variable. [Compiler lowering](src/Language/PureScript/Make/NpmCalls.hs) checks the receiver's resolved binding position. An unrelated record field called `schema.parse` keeps its ordinary PureScript meaning, even in the same module.
+2. [x] **Distinguish nested effects from bound values.** The [compiler](src/Language/PureScript/Make/Npm.hs) sends one ordered batch. A `ref` points to an already evaluated result, and an `invoke` points to an effect nested inside another call. A method carries its receiver as a separate reference. Each index can only refer to an earlier call in this batch. These indexes have no persistent meaning.
+3. [x] **Keep generic types in the checker.** The [worker](npm-interop/checker.ts) refers to the inferred return types of previous adapters in one virtual TypeScript module. It calls methods on their receiver to preserve `this`. Neither the compiler nor the checker runs the npm package to infer types.
+4. [x] **Protect the boundary.** Class instances and schemas retain their JavaScript identity. Each opaque call site gets a distinct private PureScript type. The transitive export check rejects an opaque type in an exported signature, including inside a record or an effect. No internal TypeScript type IDs enter externs. A closed record with supported fields can cross module boundaries. Adapters copy its known fields recursively, including when passing it back to JavaScript.
+5. [x] **Exercise real packages.** The [native tests](npm-interop/native.test.mjs) cover Zod, a stateful class, wrong methods and arguments, nested effect ordering, record mutation, type inference across modules and rejected opaque exports. Each effect runs only when its enclosing action runs. Nested effects run in source order.
+
+**Current scope.** The compiler follows a direct call, an inline record field or a simple variable bound from a call by `<-`. It does not infer arbitrary reference flow through aliases, higher-order functions or module boundaries. Write `schema <- Zod.object(...)` followed by `schema.parse(input)`. Methods use a named receiver. Opaque identities are specific to their originating call site. Optional, open, nullish and untyped fields cannot be exposed as ordinary record fields. Opaque objects nested inside returned data also need an explicit representation before they can be exposed.
 
 ## Next milestones
-
-### 3. Keep complex types in TypeScript
-
-Use typed opaque references for class instances and intermediate generic values. Keep the method receiver intact. Start with references local to a module. Use `Zod.object({ name: Zod.string() })` as a test case. The schema can stay opaque while the parsed value becomes a PureScript record. Define stable identities before exporting opaque types across module boundaries. Never persist a TypeScript process's internal type IDs.
 
 ### 4. Support callbacks and larger projects
 

@@ -32,24 +32,40 @@ export type BatchResult = { js: string } | { errors: ImportError[] }
 // A call whose argument types come from the PureScript expression. A
 // primitive name is a runtime value, a literal is checked as its literal type
 // and a record is a fresh inline object, so excess fields are reported.
+//
+// With references, an argument can also be the result of an earlier call of
+// the batch: {ref: i} is a value PureScript already has, {invoke: i} is the
+// effect of call i, which runs exactly once when the enclosing call runs.
 export type Arg =
   | string
   | { literal: boolean | string | number }
   | { record: { readonly [key: string]: Arg } }
+  | { ref: number }
+  | { invoke: number }
 
-export interface CallRequest {
-  specifier: string
-  name: string
-  args: readonly Arg[]
-}
+// A named export of a package, or with references a method of the result of
+// an earlier call, which stays its receiver.
+export type CallRequest =
+  | { specifier: string, name: string, args: readonly Arg[] }
+  | { receiver: number, name: string, args: readonly Arg[] }
 
 // What a call returns once its effect runs. Unions have exactly two members,
-// with plain values before promises.
-export type Result = "String" | "Number" | "Boolean" | { promise: Result } | { union: [Result, Result] }
+// with plain values before promises. With references, a closed object of
+// data becomes a record, copied field by field, and any other object is an
+// opaque handle named by the call that made it, only ever at the top level.
+export type Result =
+  | "String" | "Number" | "Boolean"
+  | { promise: Result }
+  | { union: [Result, Result] }
+  | { record: { [field: string]: Result } }
+  | { opaque: number }
 
 export interface BatchRequest {
   imports?: readonly ImportRequest[]
   calls?: readonly CallRequest[]
+  // Enables references, receivers, records and opaque results. Without it a
+  // batch is checked and emitted exactly as before.
+  references?: boolean
 }
 
 // 'kind' is only set when a request has both imports and calls, so a request
@@ -141,7 +157,32 @@ function isRecord(arg: Arg): arg is { record: { readonly [key: string]: Arg } } 
   return typeof arg === "object" && arg !== null && "record" in arg
 }
 
-function validateArg(arg: Arg, position: string): string[] {
+function isReference(arg: Arg): arg is { ref: number } | { invoke: number } {
+  return typeof arg === "object" && arg !== null && ("ref" in arg || "invoke" in arg)
+}
+
+const referenced = (arg: { ref: number } | { invoke: number }) => "ref" in arg ? arg.ref : arg.invoke
+
+function isMethod(request: CallRequest): request is { receiver: number, name: string, args: readonly Arg[] } {
+  return "receiver" in request
+}
+
+// Where the calls of a batch may point: only to earlier calls, and only when
+// the request opted into references.
+interface Scope {
+  references: boolean
+  index: number
+}
+
+function validateIndex(target: unknown, what: string, scope: Scope): string[] {
+  if (!scope.references) return [`${what} needs a request with "references": true`]
+  if (typeof target !== "number" || !Number.isInteger(target) || target < 0 || target >= scope.index) {
+    return [`${what} must name an earlier call, not ${JSON.stringify(target)}`]
+  }
+  return []
+}
+
+function validateArg(arg: Arg, position: string, scope: Scope): string[] {
   if (typeof arg === "string") return isPrimitive(arg) ? [] : [unsupported(arg, position)]
   if (isLiteral(arg)) {
     const { literal } = arg
@@ -152,66 +193,170 @@ function validateArg(arg: Arg, position: string): string[] {
   }
   if (isRecord(arg) && typeof arg.record === "object" && arg.record !== null) {
     return Object.entries(arg.record).flatMap(([key, field]) =>
-      validateArg(field, `field ${JSON.stringify(key)} of ${position}`))
+      validateArg(field, `field ${JSON.stringify(key)} of ${position}`, scope))
   }
+  if (isReference(arg)) return validateIndex(referenced(arg), `The reference in ${position}`, scope)
   return [`Unsupported ${position}: expected a primitive type, a literal or a record`]
 }
 
-function validateCall({ specifier, name, args }: CallRequest): string[] {
+const identifier = /^[A-Za-z_$][A-Za-z0-9_$]*$/
+
+function validateCall(request: CallRequest, scope: Scope): string[] {
   const problems: string[] = []
-  // The export name only appears as the imported name of an aliased import, so
-  // JavaScript keywords are fine; 'default' is not a named export.
-  if (!/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(name) || name === "default") {
-    problems.push(`Cannot call '${name}': expected a simple named export`)
+  const { name, args } = request
+  if (isMethod(request)) {
+    problems.push(...validateIndex(request.receiver, "The receiver", scope))
+    if (!identifier.test(name)) problems.push(`Cannot call method '${name}': expected a simple method name`)
+  } else {
+    // The export name only appears as the imported name of an aliased import,
+    // so JavaScript keywords are fine; 'default' is not a named export.
+    if (!identifier.test(name) || name === "default") {
+      problems.push(`Cannot call '${name}': expected a simple named export`)
+    }
+    problems.push(...validateSpecifier(request.specifier))
   }
-  problems.push(...validateSpecifier(specifier))
-  args.forEach((arg, i) => problems.push(...validateArg(arg, `argument ${i + 1}`)))
+  args.forEach((arg, i) => problems.push(...validateArg(arg, `argument ${i + 1}`, scope)))
   return problems
+}
+
+// The earlier calls that a call needs, directly.
+function dependencies(request: CallRequest): number[] {
+  const found = new Set<number>()
+  if (isMethod(request)) found.add(request.receiver)
+  const visit = (arg: Arg): void => {
+    if (isReference(arg)) found.add(referenced(arg))
+    else if (isRecord(arg)) Object.values(arg.record).forEach(visit)
+  }
+  request.args.forEach(visit)
+  return [...found]
 }
 
 // Field names are written bare when they can be, which keeps TypeScript's
 // messages readable, and quoted otherwise. A '__proto__' key in an object
 // literal would set the prototype instead of a field, so that key alone is
 // written as a computed property.
-const property = (name: string) => /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(name) ? name : JSON.stringify(name)
+const property = (name: string) => identifier.test(name) ? name : JSON.stringify(name)
 const key = (name: string) => name === "__proto__" ? `["__proto__"]` : property(name)
+const field = (path: string, name: string) => `${path}[${JSON.stringify(name)}]`
 
-// The static type of a curried parameter as PureScript passes it.
+// The static type of a curried parameter as PureScript passes it. A reference
+// is typed by the earlier adapter, so generic instantiations carry over.
 function argType(arg: Arg): string {
   if (typeof arg === "string") return types[arg as Primitive]
   if (isLiteral(arg)) return JSON.stringify(arg.literal)
+  if (isReference(arg)) return "ref" in arg ? resultType(arg.ref) : `() => ${resultType(arg.invoke)}`
   const fields = Object.entries(arg.record).map(([name, field]) => `${property(name)}: ${argType(field)}`)
   return `{ ${fields.join("; ")} }`
+}
+
+interface ArgumentContext {
+  effects: { index: number, code: string }[]
+  results?: ReadonlyMap<number, Result>
 }
 
 // The argument expression. Literals are the checked constants rather than the
 // passed value, and a record is rebuilt with exactly its checked fields, so
 // TypeScript sees a fresh literal and the library never receives a shared
-// PureScript value it could mutate.
-function argValue(arg: Arg, path: string): string {
+// PureScript value it could mutate. An invoked effect runs here, inside the
+// enclosing thunk, once per run.
+function argValue(arg: Arg, path: string, context?: ArgumentContext): string {
   if (typeof arg === "string") return path
   if (isLiteral(arg)) return JSON.stringify(arg.literal)
-  const fields = Object.entries(arg.record).map(([name, field]) =>
-    `${key(name)}: ${argValue(field, `${path}[${JSON.stringify(name)}]`)}`)
+  if (isReference(arg)) {
+    if (!context) throw new Error("A nested call requires reference mode")
+    if ("ref" in arg) {
+      // A prior result may also be in use by PureScript. Preserve identity
+      // for opaque handles, but pass a fresh deep copy of data records.
+      const result = context.results?.get(arg.ref)
+      return result ? copyValue(result, path) ?? path : path
+    }
+    const { effects } = context
+    const name = `$npmNested${effects.length}`
+    effects.push({ index: arg.invoke, code: `  const ${name} = ${path}()\n` })
+    return name
+  }
+  const fields = Object.entries(arg.record).map(([name, value]) =>
+    `${key(name)}: ${argValue(value, field(path, name), context)}`)
   return `{ ${fields.join(", ")} }`
 }
 
 // The probe and the runtime adapter are the same code: the inferred type of
 // the delayed call is the result. Nothing runs during inference.
-function callAdapter({ specifier, name, args }: CallRequest, index: number): string {
+function callAdapter(request: CallRequest, index: number): string {
+  const { name, args } = request as { specifier: string, name: string, args: readonly Arg[] }
   const target = `$npmCallTarget${index}`
   const params = args.map((arg, i) => `(a${i}: ${argType(arg)}) => `).join("")
   const values = args.map((arg, i) => argValue(arg, `a${i}`)).join(", ")
-  return `import { ${name} as ${target} } from ${JSON.stringify(specifier)}
+  return `import { ${name} as ${target} } from ${JSON.stringify((request as { specifier: string }).specifier)}
 export const $npmCall${index} = ${params}() => ${target}(${values})
 `
+}
+
+// The result of call i as TypeScript inferred it: the adapter applied to all
+// of its curried parameters and then run.
+const resultType = (index: number) => `$npmResult${index}`
+
+// With references every call is in statement position, so no contextual type
+// reaches its inference, and the returned value is the one the next call sees.
+// The emitted module may copy the value on its way out; see copyValue.
+function referenceAdapter(request: CallRequest, index: number, results?: ReadonlyMap<number, Result>): string {
+  const copy = results?.get(index)
+  const { name, args } = request
+  const receiver = `$npmReceiver${index}`
+  const params = [
+    ...isMethod(request) ? [`(${receiver}: ${resultType(request.receiver)}) => `] : [],
+    ...args.map((arg, i) => `(a${i}: ${argType(arg)}) => `),
+  ]
+  // Batch indexes follow source traversal. JSON object keys can arrive in
+  // a different order, so evaluate nested effects by index inside the thunk.
+  const context: ArgumentContext = { effects: [], results }
+  const values = args.map((arg, i) => argValue(arg, `a${i}`, context)).join(", ")
+  const run = context.effects.sort((a, b) => a.index - b.index).map(e => e.code).join("")
+  const target = isMethod(request) ? `${receiver}.${name}` : `$npmCallTarget${index}`
+  const returned = copy ? copyValue(copy, "value") ?? "value" : "value"
+  const result = "ReturnType<".repeat(params.length + 1) + `typeof $npmCall${index}` + ">".repeat(params.length + 1)
+  return `${isMethod(request) ? "" : `import { ${name} as ${target} } from ${JSON.stringify(request.specifier)}\n`}\
+export const $npmCall${index} = ${params.join("")}() => {
+${run}  const value = ${target}(${values})
+  return ${returned}
+}
+type ${resultType(index)} = ${result}
+`
+}
+
+// Records reach PureScript as fresh objects with exactly their known fields,
+// also inside promises and unions. Returns undefined if nothing needs copying.
+function copyValue(result: Result, value: string): string | undefined {
+  if (typeof result === "string" || "opaque" in result) return undefined
+  if ("record" in result) {
+    const fields = Object.entries(result.record).map(([name, inner]) =>
+      `${key(name)}: ${copyValue(inner, field("v", name)) ?? field("v", name)}`)
+    return `((v) => ({ ${fields.join(", ")} }))(${value})`
+  }
+  if ("promise" in result) {
+    const inner = copyValue(result.promise, "v")
+    return inner && `${value}.then((v) => ${inner})`
+  }
+  const copies = result.union.map(member => copyValue(member, "v"))
+  if (!copies.some(Boolean)) return undefined
+  // Members are sorted primitive, record, promise, and a union never has two
+  // records or two promises that need copying, so testing the second member
+  // tells them apart: a promise is a Promise, a record the only object.
+  const second = result.union[1]
+  const guard = typeof second !== "string" && "promise" in second
+    ? "v instanceof Promise"
+    : "typeof v === \"object\" && v !== null"
+  return `((v) => ${guard} ? ${copies[1] ?? "v"} : ${copies[0] ?? "v"})(${value})`
 }
 
 type Entry =
   | { kind: "import", index: number, request: NpmImport }
   | { kind: "call", index: number, request: CallRequest }
 
-const targetName = (entry: Entry) => entry.kind === "import" ? `$npm${entry.index}` : `$npmCallTarget${entry.index}`
+const targetName = (entry: Entry) =>
+  entry.kind === "import" ? `$npm${entry.index}`
+  : isMethod(entry.request) ? `$npmReceiver${entry.index}`
+  : `$npmCallTarget${entry.index}`
 
 // Strict TS still accepts an explicit 'any' on either side of the call.
 function importProblems(call: ts.CallExpression, checker: ts.TypeChecker): string[] {
@@ -233,8 +378,10 @@ function importProblems(call: ts.CallExpression, checker: ts.TypeChecker): strin
 function argumentProblems(call: ts.CallExpression, checker: ts.TypeChecker): string[] {
   const problems: string[] = []
   function visit(expression: ts.Expression, position: string): void {
+    // A field has no contextual type when its object meets unknown or object,
+    // which accept any value without pretending to know its type.
     const expected = checker.getContextualType(expression)
-    if (!expected || expected.flags & ts.TypeFlags.Any) {
+    if (expected && expected.flags & ts.TypeFlags.Any) {
       problems.push(`Cannot verify ${position}: the declaration accepts any`)
       return
     }
@@ -253,7 +400,10 @@ function argumentProblems(call: ts.CallExpression, checker: ts.TypeChecker): str
 }
 
 const order = (result: Result) =>
-  typeof result === "string" ? ["String", "Number", "Boolean"].indexOf(result) : "promise" in result ? 3 : 4
+  typeof result === "string" ? ["String", "Number", "Boolean"].indexOf(result)
+  : "record" in result ? 3 : "promise" in result ? 4 : 5
+
+const needsCopy = (result: Result) => copyValue(result, "v") !== undefined
 
 function isPromise(type: ts.Type, program: ts.Program): type is ts.TypeReference {
   const symbol = type.getSymbol()
@@ -265,9 +415,63 @@ function isPromise(type: ts.Type, program: ts.Program): type is ts.TypeReference
 
 type Inferred = { result: Result } | { problem: string }
 
+interface Inference {
+  checker: ts.TypeChecker
+  program: ts.Program
+  references: boolean
+  // The call whose result this is at the top level, so that a library object
+  // can become its opaque handle. Unset inside promises, unions and records.
+  call?: number
+}
+
+const isObjectType = (type: ts.Type) =>
+  !!(type.flags & (ts.TypeFlags.Object | ts.TypeFlags.NonPrimitive)) ||
+  (type.isIntersection() && type.types.every(isObjectType))
+
+// Library objects have behaviour or identity that a copy would lose: classes,
+// functions, methods and symbol or private keys. PureScript only holds them.
+function hasBehaviour(type: ts.Type, checker: ts.TypeChecker): boolean {
+  if (type.flags & ts.TypeFlags.NonPrimitive) return true
+  if (type.isIntersection()) return type.types.some(member => hasBehaviour(member, checker))
+  if (type.getSymbol()?.flags! & ts.SymbolFlags.Class) return true
+  if (checker.getSignaturesOfType(type, ts.SignatureKind.Call).length) return true
+  if (checker.getSignaturesOfType(type, ts.SignatureKind.Construct).length) return true
+  return checker.getPropertiesOfType(type).some(property =>
+    !!(property.flags & ts.SymbolFlags.Method) ||
+    /^__[@#]/.test(property.getName()) ||
+    checker.getSignaturesOfType(checker.getNonNullableType(checker.getTypeOfSymbol(property)), ts.SignatureKind.Call).length > 0)
+}
+
+// A closed object of data: every field is required, named by a string and
+// itself data. Optional, nullish, any and unknown fields are rejected rather
+// than guessed.
+function toRecord(type: ts.Type, inference: Inference, ancestors: readonly ts.Type[]): Inferred {
+  const { checker } = inference
+  const show = checker.typeToString(type)
+  if (checker.getIndexInfosOfType(type).length) {
+    return { problem: `Unsupported result type '${show}': records with an index signature are open` }
+  }
+  const properties = checker.getPropertiesOfType(type)
+  if (!properties.length) return { problem: `Unsupported result type '${show}': it has no fields to read` }
+  const fields: [string, Result][] = []
+  for (const property of properties) {
+    const name = property.getName()
+    if (property.flags & ts.SymbolFlags.Optional) {
+      return { problem: `Unsupported optional field '${name}' in '${show}'` }
+    }
+    const value = toResult(checker.getTypeOfSymbol(property), inference, [...ancestors, type])
+    if ("problem" in value) return { problem: `${value.problem} in field '${name}' of '${show}'` }
+    fields.push([name, value.result])
+  }
+  return { result: { record: Object.fromEntries(fields) } }
+}
+
 // Describe a result type in terms PureScript can represent, or explain why
 // it cannot. A JS number never becomes an Int.
-function toResult(type: ts.Type, checker: ts.TypeChecker, program: ts.Program, ancestors: readonly ts.Type[] = []): Inferred {
+function toResult(type: ts.Type, inference: Inference, ancestors: readonly ts.Type[] = []): Inferred {
+  const { checker, program } = inference
+  const { references } = inference
+  const nested = { ...inference, call: undefined }
   // A declaration can recursively alias a promise or a union. The wire
   // format describes finite trees, so report the call instead of overflowing.
   if (ancestors.includes(type)) return { problem: "Unsupported recursive result type" }
@@ -283,32 +487,54 @@ function toResult(type: ts.Type, checker: ts.TypeChecker, program: ts.Program, a
   ] as const) {
     if (checker.isTypeAssignableTo(type, primitive)) return { result }
   }
+  const opaque = (): Inferred | undefined =>
+    inference.call === undefined ? undefined : { result: { opaque: inference.call } }
   if (isPromise(type, program)) {
     const [inner] = checker.getTypeArguments(type)
     if (!inner) return { problem: `Cannot read the value type of '${show()}'` }
-    const value = toResult(inner, checker, program, [...ancestors, type])
+    const value = toResult(inner, nested, [...ancestors, type])
     return "result" in value ? { result: { promise: value.result } } : { problem: `${value.problem} in '${show()}'` }
   }
   if (type.isUnion()) {
     const members: Result[] = []
+    let problem: string | undefined
     for (const member of type.types) {
-      const value = toResult(member, checker, program, [...ancestors, type])
-      if ("problem" in value) return { problem: `${value.problem} in '${show()}'` }
+      const value = toResult(member, nested, [...ancestors, type])
+      if ("problem" in value) {
+        problem = `${value.problem} in '${show()}'`
+        break
+      }
       if (!members.some(known => JSON.stringify(known) === JSON.stringify(value.result))) members.push(value.result)
     }
-    members.sort((a, b) => order(a) - order(b) || JSON.stringify(a).localeCompare(JSON.stringify(b)))
-    const [first, second, ...rest] = members
-    if (!second) return { result: first! }
-    if (!rest.length) return { result: { union: [first!, second] } }
-    return { problem: `Unsupported result type '${show()}': at most two alternatives are supported` }
+    if (!problem) {
+      members.sort((a, b) => order(a) - order(b) || JSON.stringify(a).localeCompare(JSON.stringify(b)))
+      const [first, second, ...rest] = members
+      if (!second) return { result: first! }
+      if (rest.length) {
+        problem = `Unsupported result type '${show()}': at most two alternatives are supported`
+      } else if (references && order(first!) === order(second) && order(first!) > 2 && (needsCopy(first!) || needsCopy(second))) {
+        problem = `Unsupported result type '${show()}': its alternatives cannot be told apart at runtime`
+      } else {
+        return { result: { union: [first!, second] } }
+      }
+    }
+    // A union of objects, such as a library's tagged results, stays whole.
+    return type.types.every(isObjectType) ? opaque() ?? { problem } : { problem }
+  }
+  if (references && isObjectType(type)) {
+    if (hasBehaviour(type, checker)) {
+      return opaque() ?? { problem: `Cannot return the library object '${show()}' inside a result; only a call's own result can be opaque` }
+    }
+    return toRecord(type, nested, ancestors)
   }
   return { problem: `Unsupported result type '${show()}': expected string, number, boolean, a promise or a union of two` }
 }
 
-function callProblems(call: ts.CallExpression, checker: ts.TypeChecker, program: ts.Program): { problems: string[], result?: Result } {
+function callProblems(call: ts.CallExpression, inference: Inference): { problems: string[], result?: Result } {
+  const { checker } = inference
   if (!checker.getResolvedSignature(call)) return { problems: ["Cannot resolve the call"] }
   const problems = argumentProblems(call, checker)
-  const inferred = toResult(checker.getTypeAtLocation(call), checker, program)
+  const inferred = toResult(checker.getTypeAtLocation(call), inference)
   return "result" in inferred
     ? { problems, result: inferred.result }
     : { problems: [...problems, inferred.problem] }
@@ -346,11 +572,13 @@ interface Check {
 
 // Check and emit one virtual module. Resolve packages beside the eventual
 // output, so the check sees the consumer's dependencies rather than ours.
-function check(directory: string, entries: readonly Entry[], host: ts.CompilerHost): Check {
+function check(directory: string, entries: readonly Entry[], host: ts.CompilerHost, references: boolean): Check {
   const file = resolve(directory, "__purs_npm.mts")
-  const text = entries.map(entry =>
-    entry.kind === "import" ? adapter(entry.request, entry.index) : callAdapter(entry.request, entry.index)).join("")
-  const source = ts.createSourceFile(file, text, ts.ScriptTarget.ES2022, true)
+  const generate = (copies?: ReadonlyMap<number, Result>) => entries.map(entry =>
+    entry.kind === "import" ? adapter(entry.request, entry.index)
+    : references ? referenceAdapter(entry.request, entry.index, copies)
+    : callAdapter(entry.request, entry.index)).join("")
+  const source = ts.createSourceFile(file, generate(), ts.ScriptTarget.ES2022, true)
   const program = ts.createProgram([file], options, {
     ...host,
     getSourceFile: (path, ...rest) => path === file ? source : host.getSourceFile(path, ...rest),
@@ -359,20 +587,33 @@ function check(directory: string, entries: readonly Entry[], host: ts.CompilerHo
     .map(d => ({ code: d.code, message: ts.flattenDiagnosticMessageText(d.messageText, "\n") }))
   const calls = new Map<string, ts.CallExpression>()
   ;(function visit(node: ts.Node): void {
-    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)) calls.set(node.expression.text, node)
+    if (ts.isCallExpression(node)) {
+      const callee = ts.isPropertyAccessExpression(node.expression) ? node.expression.expression : node.expression
+      if (ts.isIdentifier(callee)) calls.set(callee.text, node)
+    }
     ts.forEachChild(node, visit)
   })(source)
   const checker = program.getTypeChecker()
+  const results = diagnostics.length ? [] : entries.map(entry => {
+    const call = calls.get(targetName(entry))
+    if (!call) throw new Error(`The generated call to ${targetName(entry)} is missing`)
+    if (entry.kind === "import") return { problems: importProblems(call, checker) }
+    return callProblems(call, { checker, program, references, call: entry.index })
+  })
   return {
     diagnostics,
-    entries: diagnostics.length ? [] : entries.map(entry => {
-      const call = calls.get(targetName(entry))
-      if (!call) throw new Error(`The generated call to ${targetName(entry)} is missing`)
-      return entry.kind === "import"
-        ? { problems: importProblems(call, checker) }
-        : callProblems(call, checker, program)
-    }),
+    entries: results,
     emit() {
+      if (references) {
+        // The checked module with copies of record results. Copies only read
+        // the fields of the checked type, so they need no second check.
+        const copies = new Map<number, Result>()
+        entries.forEach((entry, i) => {
+          const result = results[i]?.result
+          if (entry.kind === "call" && result) copies.set(entry.index, result)
+        })
+        return ts.transpileModule(generate(copies), { compilerOptions: options, fileName: file }).outputText
+      }
       let js: string | undefined
       program.emit(source, (_, output) => { js = output })
       if (js === undefined) throw new Error("TypeScript did not emit the import adapter")
@@ -392,6 +633,7 @@ const describe = ({ code, message }: { code: number, message: string }) => `TS${
  */
 export function checkBatch(directory: string, request: BatchRequest): CallBatchResult {
   const { imports = [], calls } = request
+  const references = request.references === true
   const mixed = request.imports !== undefined && calls !== undefined
   const errors: BatchError[] = []
   const fail = (entry: { kind: Entry["kind"], index: number }, message: string) =>
@@ -405,7 +647,7 @@ export function checkBatch(directory: string, request: BatchRequest): CallBatchR
     else valid.push({ kind: "import", index, request: request as NpmImport })
   })
   ;(calls ?? []).forEach((request, index) => {
-    const problems = validateCall(request)
+    const problems = validateCall(request, { references, index })
     if (problems.length) problems.forEach(p => fail({ kind: "call", index }, p))
     else valid.push({ kind: "call", index, request })
   })
@@ -415,7 +657,7 @@ export function checkBatch(directory: string, request: BatchRequest): CallBatchR
   const rank = (e: BatchError) => e.kind === "call" ? 1 : 0
   const sorted = () => ({ errors: errors.sort((a, b) => rank(a) - rank(b) || a.index - b.index) })
   if (!errors.length) {
-    const whole = check(directory, valid, host)
+    const whole = check(directory, valid, host, references)
     if (!whole.diagnostics.length) {
       valid.forEach((entry, i) => report(entry, whole.entries[i]))
       if (errors.length) return sorted()
@@ -424,12 +666,33 @@ export function checkBatch(directory: string, request: BatchRequest): CallBatchR
       return { js, results: whole.entries.filter((_, i) => valid[i]!.kind === "call").map(e => e.result!) }
     }
   }
-  // Check each entry alone, so every diagnostic, including one reported in a
-  // package's own declarations, belongs to exactly one import or call.
+  // Check each entry alone, with the earlier calls it depends on, so every
+  // diagnostic, including one reported in a package's own declarations,
+  // belongs to exactly one import or call. A call that depends on a failed
+  // call is not checked: its own errors would only repeat the cause.
+  const failed = new Set<number>((calls ?? []).map((_, i) => i).filter(i => !valid.some(e => e.kind === "call" && e.index === i)))
+  const byIndex = new Map(valid.flatMap(e => e.kind === "call" ? [[e.index, e] as const] : []))
   for (const entry of valid) {
-    const single = check(directory, [entry], host)
+    const closure = new Set<number>()
+    const collect = (index: number): void => {
+      for (const dependency of dependencies(calls![index]!)) {
+        if (!closure.has(dependency)) {
+          closure.add(dependency)
+          collect(dependency)
+        }
+      }
+    }
+    if (entry.kind === "call") collect(entry.index)
+    if ([...closure].some(i => failed.has(i))) {
+      failed.add(entry.index)
+      continue
+    }
+    const context = [...closure].sort((a, b) => a - b).map(i => byIndex.get(i)!)
+    const single = check(directory, [...context, entry], host, references)
+    const before = errors.length
     single.diagnostics.forEach(d => fail(entry, describe(d)))
-    report(entry, single.entries[0])
+    report(entry, single.entries[context.length])
+    if (entry.kind === "call" && errors.length > before) failed.add(entry.index)
   }
   if (!errors.length) throw new Error("The imports and calls are valid alone but fail together")
   return sorted()

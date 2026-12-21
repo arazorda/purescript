@@ -778,6 +778,14 @@ data Expr
   -- @Alias.member(a)@ is parsed as an ordinary application instead.
   --
   | NpmCall SourceSpan ModuleName Ident [Expr]
+  -- |
+  -- A JavaScript-style method call on a local variable with zero or several
+  -- arguments (span of the whole call, receiver variable, method name,
+  -- arguments), from @value.method()@ or @value.method(a, b)@. A
+  -- single-argument call @value.method(a)@ is parsed as an ordinary
+  -- application of a record accessor instead.
+  --
+  | NpmMethodCall SourceSpan Ident Ident [Expr]
   deriving (Show, Generic, NFData)
 
 -- |
