@@ -4,7 +4,7 @@ Use the compiler fork on your PATH. Install dependencies and build the [examples
 
 ```sh
 purs ide server --npm-worker "$PWD/worker.ts" --output-directory output \
-  'native/*.purs' 'support/**/*.purs' 'demo/.spago/p/*/src/**/*.purs'
+  'native/*.purs' 'support/**/*.purs' 'spago-example/.spago/p/effect-4.0.0/src/**/*.purs' 'spago-example/.spago/p/prelude-6.0.2/src/**/*.purs'
 ```
 
 Use a trusted worker script. The server starts one worker on the first npm request. Rebuilds and symbol lookups share its TypeScript project until the server exits. Without `--npm-worker`, ordinary IDE operations still work and npm requests report how to enable them.

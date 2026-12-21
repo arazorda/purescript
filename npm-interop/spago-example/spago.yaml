@@ -1,8 +1,9 @@
 package:
   name: checked-npm-example
   dependencies:
-    - effect
-    - prelude
+    - effect: ">=4.0.0 <5.0.0"
+    - prelude: ">=6.0.2 <7.0.0"
 workspace:
-  packageSet:
-    registry: 81.6.0
+  extraPackages:
+    effect: "4.0.0"
+    prelude: "6.0.2"

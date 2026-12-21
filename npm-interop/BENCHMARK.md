@@ -2,7 +2,7 @@
 
 The median unchanged build dropped from **1,875 ms to 304 ms** with the npm cache enabled. That saved **84%** of wall time on this five-module fixture. The maximum worker memory on unchanged builds fell from 586 to 163 MiB.
 
-## Milestone 6 results
+## Milestone 6 results at `817e1031`
 
 The same compiler ran three fresh workspaces with `--no-npm-cache` and three with the default cache. Each workspace went through the seven builds below in order. Times are medians in milliseconds. Worker memory is peak resident memory in MiB across the three runs.
 
@@ -28,9 +28,9 @@ A separate run with `--copies 2` checked the same behavior with ten npm modules.
 
 We used an Apple M4 Pro with 24 GiB of memory, macOS arm64, the Stack `--fast` build of this PureScript 0.15.17 fork, Node 26.14.0, TypeScript 5.9.3 and Spago 1.0.4. The fixture uses nanoid 5.1.16, marked 18.4.2, Zod 4.6.7, a local package with editable declarations and a plain PureScript module. Runtime checks call the exported PureScript functions in a fresh Node process and include a check that invalid input throws a Zod error.
 
-Wall time covers compiler startup through exit. Setup, dependency fetching and runtime checks are excluded. Cold means no existing output directory. Operating system and Node caches were left intact. The [instrumented worker](bench/worker-metrics.mjs) runs the regular checker and records peak resident memory using the larger of the kernel high-water mark and periodic RSS samples. The table gives the maximum across runs and excludes compiler memory. Results depend on the machine and the workload.
+Wall time covers compiler startup through exit. Setup, dependency fetching and runtime checks are excluded. Cold means no existing output directory. Operating system and Node caches were left intact. The original runner recorded the larger of the kernel high-water mark and periodic RSS samples. The [current worker](bench/worker-metrics.mjs) reads both at each reply. The table gives the maximum across runs and excludes compiler memory. Results depend on the machine and the workload.
 
-The [Milestone 5 baseline](bench/baseline.csv) recorded a 2.47 s cold build and a 1.90 s unchanged build. The table above compares both modes on the current compiler.
+The [Milestone 5 baseline](bench/baseline.csv) recorded a 2.47 s cold build and a 1.90 s unchanged build. The table above compares both modes on the milestone 6 compiler.
 
 ## Reproduce
 
@@ -41,4 +41,4 @@ stack exec -- npm --prefix npm-interop run bench -- --runs 3 --no-npm-cache --js
 stack exec -- npm --prefix npm-interop run bench -- --runs 3 --json "${TMPDIR:-/tmp}/npm-benchmark.json"
 ```
 
-Use an existing parent directory for the report. The [runner](benchmark.mjs) prints a summary and emits JSON containing the environment, each sample and aggregate statistics. Use `--copies 2` to double the npm-backed modules, `--purs PATH` to select a compiler, or `--keep` to retain the temporary workspaces for debugging. The [runtime checks](bench/verify.mjs) verify emitted behavior after every successful build.
+Use an existing parent directory for the report. The [runner](benchmark.mjs) prints a summary and emits `purs-npm-benchmark/2` JSON with the environment, per-build metrics and a summary of median wall time, peak worker memory and cache hits. Version 2 records whether runtime verification passed and omits individual assertion counts and separate startup and shutdown timings. Use `--copies 2` to double the npm-backed modules, `--purs PATH` to select a compiler, or `--keep` to retain the temporary workspaces for debugging. The [runtime checks](bench/verify.mjs) verify emitted behavior after every successful build.
