@@ -271,8 +271,9 @@ flattenNpmImportDecl (NpmImportDecl _ a b c _ d e) =
   pure a <> pure b <> pure c <> pure d <> flattenName e
 
 flattenImportDecl :: ImportDecl a -> DList SourceToken
-flattenImportDecl (ImportDecl _ a b c d) =
+flattenImportDecl (ImportDecl _ a lazy b c d) =
   pure a <>
+  foldMap pure lazy <>
   flattenName b <>
   foldMap (\(mt, is) ->
              foldMap pure mt <> flattenWrapped (flattenSeparated flattenImport) is) c <>

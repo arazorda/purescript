@@ -12,6 +12,7 @@ matchImport :: Maybe P.ModuleName -> P.ModuleName -> IdeDeclarationAnn -> Import
 matchImport matchQualifier declMod (IdeDeclarationAnn _ decl) (Import importMod declTy qualifier) | declMod == importMod && matchQualifier == qualifier =
   case declTy of 
     P.Implicit -> True
+    P.LazyImport -> True
     P.Explicit refs -> any (matchRef decl) refs
     P.Hiding refs -> not $ any (matchRef decl) refs
   where

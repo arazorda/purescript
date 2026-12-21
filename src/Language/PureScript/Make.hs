@@ -51,7 +51,8 @@ import Language.PureScript.Make.BuildPlan qualified as BuildPlan
 import Language.PureScript.Make.Cache qualified as Cache
 import Language.PureScript.Make.Actions as Actions
 import Language.PureScript.Make.Monad as Monad
-import Language.PureScript.Make.Npm (hasNpmImports, lowerCalls, resolveNpm, restoreNames)
+import Language.PureScript.Make.Lazy (lazyNames, lowerLazyImports, resolveLazyImports, warnStaticUses)
+import Language.PureScript.Make.Npm (hasNpmImports, lowerCalls, memberNames, resolveNpm, restoreNames)
 import Language.PureScript.CoreFn qualified as CF
 import System.Directory (doesFileExist)
 import System.FilePath (replaceExtension)
@@ -91,26 +92,29 @@ rebuildModuleWithIndex
   -> m ExternsFile
 rebuildModuleWithIndex MakeActions{..} exEnv externs m@(Module _ _ moduleName _ _) moduleIndex = do
   progress $ CompilingModule moduleName moduleIndex
-  (lowered, npmCalls) <- lowerCalls m
+  (withoutCalls, npmCalls) <- lowerCalls m
   let env = foldl' (flip applyExternsFileToEnvironment) initEnvironment externs
+      (lowered, lazyValues) = lowerLazyImports withoutCalls
+      names = memberNames npmCalls <> lazyNames lazyValues
       withPrim = importPrim lowered
   lint withPrim
 
-  ((Module ss coms _ elaborated exps, env', npmJs), nextVar) <- runSupplyT 0 $ do
+  ((Module ss coms _ elaborated exps, env', foreignJs), nextVar) <- runSupplyT 0 $ do
     (desugared, (exEnv', usedImports)) <- runStateT (desugar externs withPrim) (exEnv, mempty)
     let modulesExports = (\(_, _, exports) -> exports) <$> exEnv'
-        typeCheck modl = warnAndRethrow (restoreNames npmCalls) $
+        typeCheck modl = warnAndRethrow (restoreNames names) $
           runStateT (typeCheckModule modulesExports modl) $ emptyCheckState env
         inferArguments = censor (const mempty) . fmap fst . typeCheck
-    (resolved, npmJs, npmTypes) <- resolveNpm inferArguments (lift . checkNpm moduleName) npmCalls desugared
+    (loaded, lazyJs, lazyUses) <- resolveLazyImports modulesExports env lazyValues desugared
+    (resolved, npmJs, npmTypes) <- resolveNpm inferArguments (lift . checkNpm moduleName) npmCalls loaded
     (checked, CheckState{..}) <- typeCheck resolved
     let usedImports' = foldl' (flip $ \(fromModuleName, newtypeCtorName) ->
-          M.alter (Just . (fmap DctorName newtypeCtorName :) . fold) fromModuleName) (M.unionWith (<>) npmTypes usedImports) checkConstructorImportsForCoercible
+          M.alter (Just . (fmap DctorName newtypeCtorName :) . fold) fromModuleName) (M.unionsWith (<>) [lazyUses, npmTypes, usedImports]) checkConstructorImportsForCoercible
     -- Imports cannot be linted before type checking because we need to
     -- known which newtype constructors are used to solve Coercible
     -- constraints in order to not report them as unused.
     censor (addHint (ErrorInModule moduleName)) $ lintImports checked exEnv' usedImports'
-    return (checked, checkEnv, npmJs)
+    return (checked, checkEnv, lazyJs <> npmJs)
 
   -- desugar case declarations *after* type- and exhaustiveness checking
   -- since pattern guards introduces cases which the exhaustiveness checker
@@ -124,7 +128,8 @@ rebuildModuleWithIndex MakeActions{..} exEnv externs m@(Module _ _ moduleName _ 
       (optimized, nextVar'') = runSupply nextVar' $ CF.optimizeCoreFn corefn
       (renamedIdents, renamed) = renameInModule optimized
       exts = moduleToExternsFile mod' env' renamedIdents
-  ffiCodegen npmJs renamed { CF.moduleForeign = [name | ExternDeclaration _ name _ CompanionModule <- elaborated] }
+  censor (addHint (ErrorInModule moduleName)) $ warnStaticUses m renamed
+  ffiCodegen foreignJs renamed { CF.moduleForeign = [name | ExternDeclaration _ name _ CompanionModule <- elaborated] }
 
   -- It may seem more obvious to write `docs <- Docs.convertModule m env' here,
   -- but I have not done so for two reasons:

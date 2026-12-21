@@ -100,6 +100,8 @@ resolveImport importModule exps imps impQual = resolveByType
     importAll ss (importRef Local)
   resolveByType ss (Just Implicit) =
     importAll ss (importRef FromImplicit)
+  resolveByType ss (Just LazyImport) =
+    importAll ss (importRef FromImplicit)
   resolveByType _ (Just (Explicit refs)) =
     checkRefs False refs >> foldM (importRef FromExplicit) imps refs
   resolveByType ss (Just (Hiding refs)) =

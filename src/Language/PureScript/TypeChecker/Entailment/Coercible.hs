@@ -701,6 +701,7 @@ lookupNewtypeConstructorInScope env currentModuleName currentModuleImports quali
     case M.lookup newtypeName exportedTypes of
       Just ([_], _) -> case importDeclType of
         Implicit -> True
+        LazyImport -> True
         Explicit refs -> any isNewtypeCtorRef refs
         Hiding refs -> not $ any isNewtypeCtorRef refs
       _ -> False

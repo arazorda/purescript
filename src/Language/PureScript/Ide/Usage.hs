@@ -69,6 +69,7 @@ directDependants declaration modules mn = Map.mapMaybe (nonEmpty . go) modules
     isImporting d = case d of
       P.ImportDeclaration _ mn' it qual | mn == mn' -> P.Qualified (P.byMaybeModuleName qual) <$> case it of
         P.Implicit -> pure declaration
+        P.LazyImport -> pure declaration
         P.Explicit refs
           | any (declaration `matchesRef`) refs -> pure declaration
         P.Explicit _ -> []

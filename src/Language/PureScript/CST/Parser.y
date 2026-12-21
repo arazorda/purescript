@@ -112,6 +112,7 @@ import Language.PureScript.PSString (PSString)
   'infixl'           { SourceToken _ (TokLowerName [] "infixl") }
   'infixr'           { SourceToken _ (TokLowerName [] "infixr") }
   'instance'         { SourceToken _ (TokLowerName [] "instance") }
+  'lazy'             { SourceToken _ (TokLowerName [] "lazy") }
   'let'              { SourceToken _ (TokLowerName [] "let") }
   'module'           { SourceToken _ (TokLowerName [] "module") }
   'newtype'          { SourceToken _ (TokLowerName [] "newtype") }
@@ -194,6 +195,7 @@ qualIdent :: { QualifiedName Ident }
   | 'as' {% toQualifiedName Ident $1 }
   | 'hiding' {% toQualifiedName Ident $1 }
   | 'from' {% toQualifiedName Ident $1 }
+  | 'lazy' {% toQualifiedName Ident $1 }
   | 'npm' {% toQualifiedName Ident $1 }
   | 'role' {% toQualifiedName Ident $1 }
   | 'nominal' {% toQualifiedName Ident $1 }
@@ -205,6 +207,7 @@ ident :: { Name Ident }
   | 'as' {% toName Ident $1 }
   | 'hiding' {% toName Ident $1 }
   | 'from' {% toName Ident $1 }
+  | 'lazy' {% toName Ident $1 }
   | 'npm' {% toName Ident $1 }
   | 'role' {% toName Ident $1 }
   | 'nominal' {% toName Ident $1 }
@@ -257,6 +260,7 @@ label :: { Label }
   | 'infixl' { toLabel $1 }
   | 'infixr' { toLabel $1 }
   | 'instance' { toLabel $1 }
+  | 'lazy' { toLabel $1 }
   | 'let' { toLabel $1 }
   | 'module' { toLabel $1 }
   | 'newtype' { toLabel $1 }
@@ -658,8 +662,9 @@ moduleImport :: { ModuleImport () }
   | 'import' 'npm' string 'as' moduleName { ModuleImportNpm (NpmImportDecl () $1 $2 (fst $3) (snd $3) $4 $5) }
 
 importDecl :: { ImportDecl () }
-  : 'import' moduleName imports { ImportDecl () $1 $2 $3 Nothing }
-  | 'import' moduleName imports 'as' moduleName { ImportDecl () $1 $2 $3 (Just ($4, $5)) }
+  : 'import' moduleName imports { ImportDecl () $1 Nothing $2 $3 Nothing }
+  | 'import' moduleName imports 'as' moduleName { ImportDecl () $1 Nothing $2 $3 (Just ($4, $5)) }
+  | 'import' 'lazy' moduleName 'as' moduleName { ImportDecl () $1 (Just $2) $3 Nothing (Just ($4, $5)) }
 
 imports :: { Maybe (Maybe SourceToken, DelimitedNonEmpty (Import ())) }
   : {- empty -} { Nothing }

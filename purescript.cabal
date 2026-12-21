@@ -338,6 +338,7 @@ library
     Language.PureScript.Make.BuildPlan
     Language.PureScript.Make.Cache
     Language.PureScript.Make.Monad
+    Language.PureScript.Make.Lazy
     Language.PureScript.Make.Npm
     Language.PureScript.Make.NpmSession
     Language.PureScript.ModuleDependencies

@@ -7,7 +7,11 @@ module Language.PureScript.Make.Npm
   , NpmReply
   , lowerCalls
   , resolveNpm
+  , memberNames
   , restoreNames
+  , effectType
+  , promiseType
+  , supportImports
   , hasNpmImports
   ) where
 
@@ -366,12 +370,14 @@ unfoldFunction ty = ([], ty)
 pretty :: SourceType -> Text
 pretty = T.stripEnd . T.pack . prettyPrintType maxBound
 
--- | Name calls in type errors by the member they call.
-restoreNames :: [Call] -> MultipleErrors -> MultipleErrors
-restoreNames calls = onErrorMessages $ \(ErrorMessage hints err) -> ErrorMessage (map hint hints) err
+memberNames :: [Call] -> M.Map Ident Ident
+memberNames calls = M.fromList [(c.binding, c.member) | c <- calls]
+
+-- | Use source names in type errors instead of generated ones.
+restoreNames :: M.Map Ident Ident -> MultipleErrors -> MultipleErrors
+restoreNames sources = onErrorMessages $ \(ErrorMessage hints err) -> ErrorMessage (map hint hints) err
   where
-  members = M.fromList [(c.binding, c.member) | c <- calls]
-  original name = M.findWithDefault name name members
+  original name = M.findWithDefault name name sources
   (_, source, _) = everywhereOnValues id (\case { Var pos name -> Var pos (original <$> name); e -> e }) id
 
   hint = \case

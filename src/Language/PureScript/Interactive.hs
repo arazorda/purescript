@@ -198,10 +198,11 @@ handleShowImportedModules print' = do
   where
   showModules = unlines . sort . map (T.unpack . showModule)
   showModule (mn, declType, asQ) =
-    "import " <> N.runModuleName mn <> showDeclType declType <>
+    "import " <> (if declType == P.LazyImport then "lazy " else "") <> N.runModuleName mn <> showDeclType declType <>
     foldMap (\mn' -> " as " <> N.runModuleName mn') asQ
 
   showDeclType P.Implicit = ""
+  showDeclType P.LazyImport = ""
   showDeclType (P.Explicit refs) = refsList refs
   showDeclType (P.Hiding refs) = " hiding " <> refsList refs
   refsList refs = " (" <> commaList (mapMaybe showRef refs) <> ")"

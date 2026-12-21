@@ -295,11 +295,8 @@ instance ToJSON Success where
 
 encodeImport :: (P.ModuleName, P.ImportDeclarationType, Maybe P.ModuleName) -> Aeson.Value
 encodeImport (P.runModuleName -> mn, importType, map P.runModuleName -> qualifier) = case importType of
-  P.Implicit ->
-    Aeson.object $
-      [ "module" .= mn
-      , "importType" .= ("implicit" :: Text)
-      ] ++ map ("qualifier" .=) (maybeToList qualifier)
+  P.Implicit -> open "implicit"
+  P.LazyImport -> open "lazy"
   P.Explicit refs ->
     Aeson.object $
       [ "module" .= mn
@@ -312,6 +309,8 @@ encodeImport (P.runModuleName -> mn, importType, map P.runModuleName -> qualifie
       , "importType" .= ("hiding" :: Text)
       , "identifiers" .= (identifierFromDeclarationRef <$> refs)
       ] ++ map ("qualifier" .=) (maybeToList qualifier)
+  where
+  open kind = Aeson.object $ ["module" .= mn, "importType" .= (kind :: Text)] ++ map ("qualifier" .=) (maybeToList qualifier)
 
 -- | Denotes the different namespaces a name in PureScript can reside in.
 data IdeNamespace = IdeNSValue | IdeNSType | IdeNSModule

@@ -35,6 +35,29 @@ The CLI stores each successful npm check next to the generated code in `<output>
 
 For Spago, run `spago build --purs-args "--npm-worker=/absolute/path/to/worker.ts"`. Use the same worker and output directory for `purs ide server`.
 
+## Lazy imports
+
+`import lazy Page.Settings as Settings` loads a PureScript module on demand, and needs no npm worker. Each value becomes an effect that returns a promise.
+
+```purescript
+import Effect (Effect)
+import JS.Npm (Promise)
+import lazy Page.Settings as Settings
+
+loadRender :: Effect (Promise (Settings.Options -> String))
+loadRender = Settings.render
+```
+
+The compiler checks the name and type, then [generates](src/Language/PureScript/Make/Lazy.hs) a JavaScript `import()` in `foreign.js`. A bundler that supports splitting, such as `esbuild --bundle --splitting --format=esm --outdir=dist`, moves the module into its own file.
+
+- Types are free to use through the alias. Constructors, operators and instances load the module immediately, so the compiler reports `LazyImportNotSplit`. It cannot see other modules that import the same module normally, which also prevents a split.
+- Values with a class constraint or a name that is not a JavaScript identifier are rejected. Export a concrete version instead.
+- `purs-backend-es` 1.4.3 copies FFI files from the source folder and misses generated ones. Copy them after its build, which npm adapters need too:
+
+```sh
+rsync -a --include='*/' --include='foreign*.js' --exclude='*' output/ output-es/
+```
+
 ## Milestones
 
 1. **Checked imports.** `foreign import nanoid from "nanoid" :: Int -> Effect String` checks a named ESM export. [Code generation](src/Language/PureScript/Make/Actions.hs) combines delayed adapters and ordinary handwritten FFI. A JavaScript number can accept an `Int` argument but cannot guarantee an `Int` result.

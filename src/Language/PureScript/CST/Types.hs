@@ -250,6 +250,8 @@ data NpmImportDecl a = NpmImportDecl
 data ImportDecl a = ImportDecl
   { impAnn :: a
   , impKeyword :: SourceToken
+  -- | @import lazy M as A@. Like @npm@, @lazy@ is contextual.
+  , impLazy :: Maybe SourceToken
   , impModule :: Name N.ModuleName
   , impNames :: Maybe (Maybe SourceToken, DelimitedNonEmpty (Import a))
   , impQual :: Maybe (SourceToken, Name N.ModuleName)

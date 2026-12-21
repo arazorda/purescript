@@ -306,6 +306,11 @@ data ImportDeclarationType
   -- An import with a list of references to hide: `import M hiding (foo)`
   --
   | Hiding [DeclarationRef]
+  -- |
+  -- An import that loads values on demand: `import lazy M as A`.
+  -- 'Language.PureScript.Make.Lazy.lowerLazyImports' removes these before desugaring.
+  --
+  | LazyImport
   deriving (Eq, Show, Generic, Serialise, NFData)
 
 isExplicit :: ImportDeclarationType -> Bool
@@ -385,6 +390,8 @@ data ForeignSource
   | NpmPackage Text
   -- | Generated for a direct npm call, and private to its module
   | NpmAdapter
+  -- | Generated for a value of a lazy import, and private to its module
+  | LazyLoader
   deriving (Show, Eq, Generic, NFData)
 
 -- |

@@ -238,6 +238,8 @@ npmSpec = describe "npm imports and calls" $ do
           [ "module Example where"
           , "import npm {- a -} \"marked\" -- b"
           , "  as Marked"
+          , "import lazy {- a -} Page.Settings -- b"
+          , "  as Settings"
           , "foreign import nanoid {- a -} from -- b"
           , "  \"nanoid\" :: Int -> Effect String"
           , "x = M.f( {- a -} a , -- b"
@@ -246,13 +248,13 @@ npmSpec = describe "npm imports and calls" $ do
     m <- parsed src
     CST.printModule m `shouldBe` src
 
-  it "keep from and npm usable as identifiers and labels" $ do
+  it "keep from, lazy and npm usable as identifiers and labels" $ do
     m <- parsed $ Text.unlines
-      [ "module Example (from, npm) where"
+      [ "module Example (from, lazy, npm) where"
       , "import Data.Generic.Rep (from, to)"
       , "foreign import from from \"pkg\" :: Int"
-      , "npm :: { npm :: Int, from :: Int } -> Int"
-      , "npm { npm, from } = { npm: npm, from }.npm"
+      , "npm :: { npm :: Int, from :: Int, lazy :: Int } -> Int"
+      , "npm { npm, from, lazy } = { npm: npm, from, lazy }.npm"
       ]
     length (CSTT.modDecls m) `shouldBe` 3
 

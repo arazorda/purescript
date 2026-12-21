@@ -7,7 +7,7 @@
   },
   "scripts": {
     "test": "tsc --noEmit && node --experimental-import-meta-resolve --test async.test.mjs *.test.ts",
-    "test:native": "node --test native.test.mjs ide.test.mjs",
+    "test:native": "node --test native.test.mjs ide.test.mjs lazy.test.mjs",
     "example": "cd spago-example && spago build --purs-args \"--npm-worker=../worker.ts\" && node verify.mjs",
     "bench": "node benchmark.mjs"
   },

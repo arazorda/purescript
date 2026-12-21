@@ -74,6 +74,8 @@ data SimpleErrorMessage
   | UnsupportedFFICommonJSExports ModuleName [Text]
   | UnsupportedFFICommonJSImports ModuleName [Text]
   | NpmImportError Text
+  | UnsupportedLazyImport Ident Text
+  | LazyImportNotSplit ModuleName
   | FileIOError Text Text -- ^ A description of what we were trying to do, and the error which occurred
   | InfiniteType SourceType
   | InfiniteKind SourceType
@@ -254,6 +256,8 @@ errorCode em = case unwrapErrorMessage em of
   UnsupportedFFICommonJSExports {} -> "UnsupportedFFICommonJSExports"
   UnsupportedFFICommonJSImports {} -> "UnsupportedFFICommonJSImports"
   NpmImportError {} -> "NpmImportError"
+  UnsupportedLazyImport{} -> "UnsupportedLazyImport"
+  LazyImportNotSplit{} -> "LazyImportNotSplit"
   FileIOError{} -> "FileIOError"
   InfiniteType{} -> "InfiniteType"
   InfiniteKind{} -> "InfiniteKind"
@@ -745,6 +749,12 @@ prettyPrintSingleError (PPEOptions codeColor full level showDocs relPath fileCon
     renderSimpleErrorMessage (NpmImportError msg) =
       paras [ line "Unable to verify an npm foreign import:"
             , indent . paras $ map line (T.lines msg)
+            ]
+    renderSimpleErrorMessage (UnsupportedLazyImport name reason) =
+      line $ "The value " <> markCode (showIdent name) <> " cannot be imported lazily, because " <> reason
+    renderSimpleErrorMessage (LazyImportNotSplit mn) =
+      paras [ line $ "Module " <> markCode (runModuleName mn) <> " is imported lazily, but this module also uses its values, constructors or instances directly."
+            , line "It will load together with this module."
             ]
     renderSimpleErrorMessage InvalidDoBind =
       line "The last statement in a 'do' block must be an expression, but this block ends with a binder."
@@ -1909,6 +1919,7 @@ prettyPrintImport :: ModuleName -> ImportDeclarationType -> Maybe ModuleName -> 
 prettyPrintImport mn idt qual =
   let i = case idt of
             Implicit -> runModuleName mn
+            LazyImport -> "lazy " <> runModuleName mn
             Explicit refs -> runModuleName mn <> " (" <> T.intercalate ", " (mapMaybe prettyPrintRef refs) <> ")"
             Hiding refs -> runModuleName mn <> " hiding (" <> T.intercalate ", " (mapMaybe prettyPrintRef refs) <> ")"
   in i <> maybe "" (\q -> " as " <> runModuleName q) qual

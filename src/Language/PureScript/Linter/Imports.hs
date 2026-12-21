@@ -230,6 +230,7 @@ lintImportDecl env mni qualifierName names ss declType allowImplicit =
         then unused
         else unless' allowImplicit (checkImplicit ImplicitImport)
       Just q -> unless' (q `elem` mapMaybe getQual names) unused
+    LazyImport -> return False
     Hiding _ -> unless' allowImplicit (checkImplicit HidingImport)
     Explicit [] -> unused
     Explicit declrefs -> checkExplicit declrefs

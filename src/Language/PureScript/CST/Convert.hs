@@ -668,10 +668,11 @@ convertImportDecl
   :: String
   -> ImportDecl a
   -> (Pos.SourceAnn, N.ModuleName, AST.ImportDeclarationType, Maybe N.ModuleName)
-convertImportDecl fileName decl@(ImportDecl _ _ modName mbNames mbQual) = do
+convertImportDecl fileName decl@(ImportDecl _ _ mbLazy modName mbNames mbQual) = do
   let
     ann = uncurry (sourceAnnCommented fileName) $ importDeclRange decl
     importTy = case mbNames of
+      Nothing | isJust mbLazy -> AST.LazyImport
       Nothing -> AST.Implicit
       Just (hiding, Wrapped _ imps _) -> do
         let imps' = convertImport fileName <$> toList imps

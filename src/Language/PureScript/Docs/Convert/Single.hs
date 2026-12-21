@@ -129,7 +129,7 @@ augmentDeclarations (partitionEithers -> (augments, toplevels)) =
 
 getDeclarationTitle :: P.Declaration -> Maybe Text
 getDeclarationTitle (P.ValueDeclaration vd) = Just (P.showIdent (P.valdeclIdent vd))
-getDeclarationTitle (P.ExternDeclaration _ _ _ P.NpmAdapter) = Nothing
+getDeclarationTitle (P.ExternDeclaration _ _ _ source) | source `elem` [P.NpmAdapter, P.LazyLoader] = Nothing
 getDeclarationTitle (P.ExternDeclaration _ name _ _) = Just (P.showIdent name)
 getDeclarationTitle (P.DataDeclaration _ _ name _ _) = Just (P.runProperName name)
 getDeclarationTitle (P.ExternDataDeclaration _ name _) = Just (P.runProperName name)
