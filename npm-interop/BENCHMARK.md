@@ -1,32 +1,43 @@
 # Checked npm builds
 
-On a small workspace with five modules that use npm, the median cold build took **2.47 seconds**. Rebuilding without edits took **1.90 seconds**. All 21 compiler invocations started one worker and checked five batches, including builds with no edits or an edit confined to ordinary PureScript.
+The median unchanged build dropped from **1,875 ms to 304 ms** with the npm cache enabled. That saved **84%** of wall time on this five-module fixture. The maximum worker memory on unchanged builds fell from 586 to 163 MiB.
 
-On the unchanged builds, the worker spent a median **1.66 seconds** responding to those batches. The compiler starts a new checker for every invocation and rechecks npm-dependent modules to catch declaration changes. Sharing a project within a build saves parsing, but that state ends when the compiler exits. The next performance experiment should measure reuse across builds while preserving detection of dependency-only changes.
+## Milestone 6 results
 
-## Local baseline
+The same compiler ran three fresh workspaces with `--no-npm-cache` and three with the default cache. Each workspace went through the seven builds below in order. Times are medians in milliseconds. Worker memory is peak resident memory in MiB across the three runs.
 
-Three runs on an Apple M4 Pro with 24 GiB of memory, macOS arm64, the Stack `--fast` build of this PureScript 0.15.17 fork, Node 26.14.0, TypeScript 5.9.3 and Spago 1.0.4. The fixture uses nanoid 5.1.16, marked 18.4.2, Zod 4.6.7, a local package with editable declarations and a plain PureScript module. Each run starts with a fresh workspace and applies the following changes in order.
-
-| Build | Median ms | Range ms | Peak worker MiB | Direct calls checked | Runtime checks |
+| Build | Off (ms) | On (ms) | Hits | Off (MiB) | On (MiB) |
 |---|---:|---:|---:|---:|---:|
-| Cold | 2,467 | 2,409–2,501 | 611.4 | 18 | 12 |
-| Unchanged | 1,904 | 1,896–1,911 | 581.2 | 18 | 12 |
-| Edit plain PureScript | 1,870 | 1,849–1,901 | 596.3 | 18 | 12 |
-| Add a marked call | 1,902 | 1,817–1,926 | 604.5 | 19 | 13 |
-| Compatible declaration edit | 1,941 | 1,878–2,067 | 584.3 | 19 | 13 |
-| Breaking declaration edit | 1,940 | 1,898–2,035 | 607.2 | 18 | Skipped |
-| Restore compatible declaration | 1,887 | 1,853–2,003 | 599.2 | 19 | 13 |
+| Cold build | 2,323 | 2,374 | 0/5 | 611.4 | 582.3 |
+| Unchanged | 1,875 | 304 | 5/5 | 586.0 | 162.9 |
+| Edit plain PureScript | 1,874 | 303 | 5/5 | 574.7 | 171.3 |
+| Add a marked call | 1,841 | 665 | 4/5 | 586.7 | 309.1 |
+| Compatible declaration edit | 1,887 | 632 | 4/5 | 588.2 | 300.7 |
+| Breaking declaration edit | 1,918 | 630 | 4/5 | 575.1 | 307.5 |
+| Restore compatible declaration | 1,899 | 298 | 5/5 | 582.5 | 171.8 |
 
-The [21 samples](bench/baseline.csv) include a separate count for explicit imports. Direct calls count results in successful batches. Runtime checks count calls to compiled PureScript exports in a fresh Node process and include a check that invalid input throws a Zod error. All **225 runtime checks** passed across 18 successful builds. The other three builds correctly failed with `NpmImportError` when the fixture's declared return type changed from `string` to `string | undefined`. Restoring the declaration fixed the build each time.
+Cold builds took 2,282–2,483 ms with the cache off and 2,350–2,589 ms with it on. Every cold build checked all five modules. Unchanged builds took 1,861–1,903 ms and 303–314 ms respectively. The samples describe this workload on one machine.
+
+Each invocation still starts one worker and performs PureScript inference. A hit rechecks file contents, resolution paths and Node's choice of runtime package. It skips creating a TypeScript program and emitting the adapter again. Editing a call or a declaration invalidated only the affected module. A failed check kept the last successful entry, which became usable again when we restored the declaration.
+
+The [42 build samples](bench/incremental.csv) cover 36 successful builds with **450 runtime checks**. All six breaking edits produced the expected `NpmImportError` for `string | undefined`. The runner also checks which modules hit the cache. Counts of type-checked calls include only successful responses.
+
+A separate run with `--copies 2` checked the same behavior with ten npm modules. All ten checks were reused on the unchanged build. Adding a call rechecked one module. Changing the shared declaration rechecked both consumers and left the other eight checks reusable.
+
+## Fixture and measurement
+
+We used an Apple M4 Pro with 24 GiB of memory, macOS arm64, the Stack `--fast` build of this PureScript 0.15.17 fork, Node 26.14.0, TypeScript 5.9.3 and Spago 1.0.4. The fixture uses nanoid 5.1.16, marked 18.4.2, Zod 4.6.7, a local package with editable declarations and a plain PureScript module. Runtime checks call the exported PureScript functions in a fresh Node process and include a check that invalid input throws a Zod error.
 
 Wall time covers compiler startup through exit. Setup, dependency fetching and runtime checks are excluded. Cold means no existing output directory. Operating system and Node caches were left intact. The [instrumented worker](bench/worker-metrics.mjs) runs the regular checker and records peak resident memory using the larger of the kernel high-water mark and periodic RSS samples. The table gives the maximum across runs and excludes compiler memory. Results depend on the machine and the workload.
 
+The [Milestone 5 baseline](bench/baseline.csv) recorded a 2.47 s cold build and a 1.90 s unchanged build. The table above compares both modes on the current compiler.
+
 ## Reproduce
 
-From the repository root after the [initial setup](../PLAN.md#current-status-and-how-to-run-it), run the following command.
+From the repository root after the [initial setup](../PLAN.md#current-status-and-how-to-run-it), run both commands.
 
 ```sh
+stack exec -- npm --prefix npm-interop run bench -- --runs 3 --no-npm-cache --json "${TMPDIR:-/tmp}/npm-benchmark-off.json"
 stack exec -- npm --prefix npm-interop run bench -- --runs 3 --json "${TMPDIR:-/tmp}/npm-benchmark.json"
 ```
 

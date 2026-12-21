@@ -17,7 +17,7 @@ makeId = nanoid 10
 
 ## Current status and how to run it
 
-**Milestones 1 through 5 pass locally.** The latest run passed 1,348 Haskell examples, 76 TypeScript and runtime tests, and 38 native integration tests including four live IDE tests. See the [editor guide](npm-interop/IDE.md) for completion, documentation, go-to-definition and diagnostics.
+**Milestones 1 through 6 pass locally.** The latest run passed 1,348 Haskell examples, 89 TypeScript and runtime tests, and 44 native integration tests including five live IDE tests. See the [editor guide](npm-interop/IDE.md) for completion, documentation, go-to-definition and diagnostics.
 
 The compiler supports [checked imports](npm-interop/native/Example.purs), [direct calls](npm-interop/native/Direct.purs), [methods on opaque results](npm-interop/native/Schema.purs) and [callbacks](npm-interop/native/Callbacks.purs). A direct call asks TypeScript to infer its result from the arguments. It needs no companion JS file or PureScript foreign signature.
 
@@ -97,6 +97,8 @@ purs compile 'src/**/*.purs' '.spago/p/*/src/**/*.purs' /absolute/path/to/npm-in
 
 The flag names a script the compiler executes with Node. Use a trusted worker. Resolution starts in the emitted module's directory, so the output must be able to resolve the intended package. The [worker](npm-interop/worker.ts) uses TypeScript 5.9.3 with strict NodeNext checking. Explicit foreign imports still require primitive inputs and an `Effect` returning `String`, `Number` or `Boolean`.
 
+The CLI stores successful npm checks in `<output>/.npm-cache/` by default. Add `--no-npm-cache` to skip both reads and writes for one build. Delete that directory to clear it, including entries for modules you removed. Treat it like the rest of the generated code and only reuse output from a trusted build. The checksum detects accidental damage. A writer with access to your build output can change the code you run.
+
 To build and run the [Spago example](npm-interop/spago-example/src/Token.purs) from the repository root, use the fork on PATH or run the command below. It creates an ID with nanoid, validates it with Zod and checks the returned string.
 
 ```sh
@@ -166,6 +168,14 @@ echo input = do
 4. [x] **Check editor buffers.** The [rebuild path](src/Language/PureScript/Ide/Rebuild.hs) type-checks direct calls and declared imports in saved files and unsaved buffers. Only a saved build emits code and updates the on-disk cache. Reuse the first pass's externs when all declarations are already exported.
 5. [x] **Measure build behavior.** The [benchmark](npm-interop/benchmark.mjs) runs seven scenarios with installed packages and a local dependency whose declaration changes. It checks the emitted code after every successful build and verifies the expected diagnostic for the breaking change. See the [measurements and reproduction steps](npm-interop/BENCHMARK.md).
 6. [x] **Build through Spago.** The [example](npm-interop/spago-example/spago.yaml) uses Spago's existing `--purs-args` option with the fork. This keeps the npm worker opt-in and leaves stock compiler workspaces unchanged.
+
+## Sixth milestone — reuse successful npm checks across builds
+
+1. [x] **Keep PureScript inference in the loop.** Derive the complete batch again, including literals, callbacks and references to earlier calls. A [cache hit](npm-interop/cache.ts) reuses emitted JS and inferred types. PureScript still checks the result against the current module and its dependents.
+2. [x] **Validate the inputs.** Match the exact request, output location, checker sources, worker entry point, TypeScript implementation, options and Node environment. Replay the [project snapshot](npm-interop/project.ts) using file contents, directory lookups, missing paths and symlinks. Resolve JavaScript again with Node and verify that declarations and runtime still belong to the same installed package. Set up the output ESM manifest before resolving imports.
+3. [x] **Keep storage local and optional.** The [CLI](app/Command/Compile.hs) uses one replaceable JSON file per npm module. Only a successful whole TypeScript batch can replace it. A missing, invalid or oversized entry triggers a full check. Write failures leave the current result usable. The IDE keeps in-memory project reuse and leaves disk reuse to the CLI. Plain PureScript builds need no worker.
+4. [x] **Test invalidation.** Cover edited and missing dependencies, unchanged timestamps, newly installed packages, worker edits, corrupt storage, downstream type errors and the transition from an IDE rebuild to the CLI. See the [incremental](npm-interop/incremental.test.mjs), [snapshot](npm-interop/snapshot.test.ts) and [IDE](npm-interop/ide.test.mjs) tests.
+5. [x] **Measure the tradeoff.** Run the [same scenarios](npm-interop/BENCHMARK.md) with reuse enabled and disabled. Check each module’s hit or miss, run the generated code, and require the expected error on a breaking declaration change.
 
 ## Design boundaries
 

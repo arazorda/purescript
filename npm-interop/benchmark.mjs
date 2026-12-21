@@ -3,7 +3,7 @@
 // real worker, the installed marked, zod and nanoid, and the demo's Prelude
 // and Effect sources, in disposable workspaces under the OS temp directory.
 //
-//   node benchmark.mjs [--runs N] [--copies N] [--json FILE] [--purs PATH] [--keep]
+//   node benchmark.mjs [--runs N] [--copies N] [--no-npm-cache] [--json FILE] [--purs PATH] [--keep]
 //
 // Each run builds a fresh workspace and measures, in order:
 //   cold            no output directory
@@ -13,6 +13,10 @@
 //   dts-compatible  a declaration file changed compatibly
 //   dts-breaking    a declaration file changed incompatibly; must fail
 //   dts-restore     the compatible declaration file is back
+// By default purs keeps its persistent cache of successful npm checks in
+// output/.npm-cache; --no-npm-cache passes the same flag to purs for an
+// equivalent baseline. Every worker response is attributed to its module and
+// counted as newly type-checked or served from the cache.
 // Every successful build is executed in a fresh Node process, which calls
 // each npm-backed export and checks its result. Any unexpected compiler
 // result, runtime failure or missing worker metric fails the benchmark.
@@ -32,6 +36,8 @@ const verifier = join(root, "bench", "verify.mjs")
 const demo = join(root, "demo")
 const packages = ["marked", "nanoid", "zod"]
 const native = ["Example", "Direct", "Schema", "Callbacks"]
+// Every module that sends the worker a batch, per copy.
+const npmModules = [...native, "BenchFixture"]
 const compileTimeout = 10 * 60 * 1000
 const metricsTimeout = 30 * 1000
 
@@ -39,6 +45,8 @@ const usage = `Usage: node benchmark.mjs [options]
 
   --runs N      fresh workspaces to measure, each with every scenario (default 3)
   --copies N    copies of each npm-backed module per workspace (default 1)
+  --no-npm-cache
+                pass --no-npm-cache to purs compile, so every batch is checked
   --json FILE   also write the JSON report to FILE
   --purs PATH   compiler to run (default: $PURS, then purs on PATH)
   --keep        keep the workspaces, and print where they are
@@ -52,6 +60,7 @@ function options() {
       copies: { type: "string", default: "1" },
       json: { type: "string" },
       purs: { type: "string" },
+      "no-npm-cache": { type: "boolean", default: false },
       keep: { type: "boolean", default: false },
       help: { type: "boolean", default: false },
     },
@@ -72,6 +81,7 @@ function options() {
     copies: count("copies", 50),
     json: values.json && resolve(values.json),
     purs: values.purs ?? process.env.PURS ?? "purs",
+    npmCache: !values["no-npm-cache"],
     keep: values.keep,
   }
 }
@@ -138,8 +148,11 @@ function environment(purs) {
     }
   }
   const help = run(purs, ["compile", "--help"], root)
-  if (!`${help.stdout}${help.stderr}`.includes("--npm-worker")) {
-    throw new Error(`${purs} has no --npm-worker option. Set PURS or --purs to the npm-interop build of purs.`)
+  const text = `${help.stdout}${help.stderr}`
+  for (const flag of ["--npm-worker", "--no-npm-cache"]) {
+    if (!text.includes(flag)) {
+      throw new Error(`${purs} has no ${flag} option. Set PURS or --purs to a current npm-interop build of purs.`)
+    }
   }
   const pursPath = purs.includes("/") ? resolve(purs) : version("which", [purs])
   const cpu = cpus()
@@ -255,13 +268,37 @@ async function workerMetrics(directory) {
   }
 }
 
-function summarizeWorkers(workers) {
+// Each npm module of the workspace must get exactly one response per build.
+// With the cache, every response must report "hit" or "miss"; without it,
+// none may. Newly type-checked work is counted apart from cached results:
+// callsChecked keeps its milestone 5 meaning, all call results in successful
+// responses, and equals callsTypechecked + callsFromCache.
+function summarizeWorkers(workers, { copies, npmCache, cacheDir }) {
   const requests = workers.flatMap(w => w.requests)
   if (workers.some(w => !w.requests.length) || requests.some(r => r.malformed || r.unparsable)) {
     throw new Error("Incomplete worker request or response metrics")
   }
+  const expected = Array.from({ length: copies }, (_, copy) => npmModules.map(name => `${name}${copy}`)).flat().sort()
+  const answered = requests.map(r => r.module).sort()
+  if (JSON.stringify(answered) !== JSON.stringify(expected)) {
+    throw new Error(`Expected one worker response for each of ${expected.join(", ")}; got ${answered.join(", ") || "none"}`)
+  }
+  for (const worker of workers) {
+    if (npmCache ? worker.cacheDir !== cacheDir : worker.cacheDir !== null) {
+      throw new Error(`The worker was started with --cache-dir ${worker.cacheDir ?? "(none)"}, expected ${npmCache ? cacheDir : "none"}`)
+    }
+  }
+  for (const r of requests) {
+    const valid = npmCache ? r.cache === "miss" || (r.ok && r.cache === "hit") : r.cache === undefined
+    if (!valid) {
+      throw new Error(`${r.module}: unexpected cache field ${JSON.stringify(r.cache)} in a ${r.ok ? "successful" : "contract error"} response`)
+    }
+  }
   const ok = requests.filter(r => r.ok)
+  const checked = ok.filter(r => r.cache !== "hit")
+  const cached = ok.filter(r => r.cache === "hit")
   const sum = (list, key) => list.reduce((n, r) => n + (r[key] ?? 0), 0)
+  const status = r => r.ok ? (r.cache ?? "checked") : "error"
   return {
     processes: workers.length,
     requests: requests.length,
@@ -272,6 +309,15 @@ function summarizeWorkers(workers) {
     callsChecked: sum(ok, "results"),
     callbacksChecked: sum(ok, "callbacks"),
     contractErrors: sum(requests, "errors"),
+    cacheHits: requests.filter(r => r.cache === "hit").length,
+    cacheMisses: requests.filter(r => r.cache === "miss").length,
+    importsTypechecked: sum(checked, "imports"),
+    importsFromCache: sum(cached, "imports"),
+    callsTypechecked: sum(checked, "results"),
+    callsFromCache: sum(cached, "results"),
+    callbacksTypechecked: sum(checked, "callbacks"),
+    callbacksFromCache: sum(cached, "callbacks"),
+    modules: Object.fromEntries(requests.map(r => [r.module, status(r)]).sort(([a], [b]) => a.localeCompare(b))),
     peakRssBytes: workers.length ? Math.max(...workers.map(w => Math.max(w.maxRssBytes, w.sampledPeakRssBytes))) : null,
     kernelMaxRssBytes: workers.length ? Math.max(...workers.map(w => w.maxRssBytes)) : null,
     sampledPeakRssBytes: workers.length ? Math.max(...workers.map(w => w.sampledPeakRssBytes)) : null,
@@ -282,9 +328,9 @@ function summarizeWorkers(workers) {
   }
 }
 
-async function compile(ws, deps, purs) {
+async function compile(ws, deps, purs, { copies, npmCache }) {
   const args = [
-    "compile", "--json-errors", "--npm-worker", wrapper,
+    "compile", "--json-errors", "--npm-worker", wrapper, ...(npmCache ? [] : ["--no-npm-cache"]),
     "src/**/*.purs", join(root, "support", "**", "*.purs"), ...deps,
   ]
   const started = performance.now()
@@ -303,7 +349,11 @@ async function compile(ws, deps, purs) {
   if (child.status !== (report.errors.length ? 1 : 0)) {
     throw new Error(`purs compile exited ${child.status} with ${report.errors.length} errors:\n${child.stderr}`)
   }
-  return { wallMs, status: child.status, errors: report.errors, warnings: report.warnings.length, worker: summarizeWorkers(await workerMetrics(ws.metrics)) }
+  const cacheDir = join(ws.directory, "output", ".npm-cache")
+  const worker = summarizeWorkers(await workerMetrics(ws.metrics), { copies, npmCache, cacheDir })
+  const cacheFiles = existsSync(cacheDir) ? readdirSync(cacheDir).filter(f => f.endsWith(".json")).length : 0
+  if (!npmCache && cacheFiles) throw new Error(`--no-npm-cache build left ${cacheFiles} files in ${cacheDir}`)
+  return { wallMs, status: child.status, errors: report.errors, warnings: report.warnings.length, worker, cacheFiles }
 }
 
 async function verify(ws, expected) {
@@ -315,12 +365,26 @@ async function verify(ws, expected) {
 
 const describeErrors = errors => errors.map(e => `${e.filename ?? "?"}:${e.position?.startLine ?? "?"} ${e.errorCode}: ${e.message}`).join("\n")
 
-async function measure(ws, deps, purs, copies, runIndex) {
+// Check the actual work as well as the result. Restoring the last successful
+// declaration can reuse it because failed checks never replace it.
+function cacheSafety(name, worker, npmCache) {
+  for (const [module, status] of Object.entries(worker.modules)) {
+    const fixture = module.startsWith("BenchFixture")
+    const changed = name === "cold" || (name === "edit-npm" && module === "Direct0")
+      || (name === "dts-compatible" && fixture)
+    const expected = name === "dts-breaking" && fixture ? "error"
+      : !npmCache ? "checked" : changed ? "miss" : "hit"
+    if (status !== expected) throw new Error(`${name}: expected ${module} to report ${expected}, got ${status}`)
+  }
+}
+
+async function measure(ws, deps, purs, copies, npmCache, runIndex) {
   const expected = { copies, plain: 0, fixture: "id" }
   const scenarios = []
   const step = async (name, change, { fails = false } = {}) => {
     change?.()
-    const build = await compile(ws, deps, purs)
+    const build = await compile(ws, deps, purs, { copies, npmCache })
+    cacheSafety(name, build.worker, npmCache)
     if (name === "cold" && (!build.worker.callsChecked || !build.worker.importsChecked || !build.worker.callbacksChecked)) {
       throw new Error("Cold build did not record the expected imports, direct calls and callbacks")
     }
@@ -386,6 +450,12 @@ function summarize(runs) {
       importsChecked: stats(pick("importsChecked")),
       callsChecked: stats(pick("callsChecked")),
       callbacksChecked: stats(pick("callbacksChecked")),
+      cacheHits: stats(pick("cacheHits")),
+      cacheMisses: stats(pick("cacheMisses")),
+      importsTypechecked: stats(pick("importsTypechecked")),
+      callsTypechecked: stats(pick("callsTypechecked")),
+      callsFromCache: stats(pick("callsFromCache")),
+      callbacksTypechecked: stats(pick("callbacksTypechecked")),
       runtimeCallsVerified: stats(samples.map(s => s.runtimeCallsVerified)),
     }]
   }))
@@ -394,11 +464,14 @@ function summarize(runs) {
 function table(summary) {
   const ms = v => v == null ? "-" : `${v.toFixed(0)}`
   const mib = v => v == null ? "-" : `${(v / 1048576).toFixed(1)}`
-  const rows = [["scenario", "wall ms (median)", "min", "max", "worker MiB (max)", "requests", "calls", "runtime calls"]]
+  const median = v => String(v?.median ?? "-")
+  const rows = [["scenario", "wall ms (median)", "min", "max", "worker MiB (max)", "requests", "hits", "misses",
+    "calls", "typechecked", "cached", "runtime calls"]]
   for (const [name, s] of Object.entries(summary)) {
     rows.push([
       name, ms(s.wallMs.median), ms(s.wallMs.min), ms(s.wallMs.max), mib(s.workerPeakRssBytes?.max),
-      String(s.workerRequests?.median ?? "-"), String(s.callsChecked?.median ?? "-"), String(s.runtimeCallsVerified?.median ?? "-"),
+      median(s.workerRequests), median(s.cacheHits), median(s.cacheMisses),
+      median(s.callsChecked), median(s.callsTypechecked), median(s.callsFromCache), median(s.runtimeCallsVerified),
     ])
   }
   const widths = rows[0].map((_, i) => Math.max(...rows.map(r => r[i].length)))
@@ -414,12 +487,16 @@ async function main() {
     format: "purs-npm-benchmark/1",
     startedAt: new Date().toISOString(),
     environment: machine,
-    settings: { runs: settings.runs, copies: settings.copies },
+    settings: { runs: settings.runs, copies: settings.copies, npmCache: settings.npmCache },
     scope: [
       "wallMs: one `purs compile --npm-worker` process, from spawn to exit, including the worker it starts. Workspace setup and runtime verification are not included.",
       "cold: a fresh workspace with no output directory. Operating system file caches and compiled Node code caches are not cleared.",
       "worker: measured inside the worker process by bench/worker-metrics.mjs, which runs the unchanged worker.ts. peakRssBytes is the larger of the kernel's peak RSS and 20 ms samples. The compiler's own memory is not measured.",
-      "callsChecked: npm call results in successful worker responses; importsChecked: explicit foreign imports in those requests.",
+      "callsChecked: npm call results in successful worker responses, whether type-checked or served from the cache; importsChecked and callbacksChecked likewise. Both are unchanged from milestone 5.",
+      "cacheHits, cacheMisses: worker responses whose top-level cache field is \"hit\" or \"miss\". The compiler enables the cache by default (worker --cache-dir <output>/.npm-cache); --no-npm-cache disables it, and then no response has a cache field and every successful response counts as type-checked.",
+      "callsTypechecked, importsTypechecked, callbacksTypechecked: the same counts for successful responses that were not cache hits; callsFromCache and the like: those served from the cache. Contract-error responses are in errorResponses and contractErrors.",
+      "modules: per build, each npm module's response: hit, miss, checked (no cache) or error. Each module must answer once and report the expected status for the scenario.",
+      "cacheFiles: JSON files in output/.npm-cache after the build.",
       "runtimeCallsVerified: npm-backed exports called and checked in a fresh Node process after each successful build.",
       "modules per copy: Example (nanoid foreign import), Direct (marked direct calls), Schema (zod objects), Callbacks (zod callbacks), BenchFixture (local package whose declarations change); plus one Plain module without npm imports.",
     ],
@@ -427,8 +504,8 @@ async function main() {
   }
   for (let i = 0; i < settings.runs; i++) {
     const ws = workspace(settings.copies)
-    process.stderr.write(`run ${i + 1}/${settings.runs}${settings.keep ? ` in ${ws.directory}` : ""}\n`)
-    report.runs.push({ run: i + 1, scenarios: await measure(ws, deps, settings.purs, settings.copies, i) })
+    process.stderr.write(`run ${i + 1}/${settings.runs}${settings.npmCache ? "" : " without the npm cache"}${settings.keep ? ` in ${ws.directory}` : ""}\n`)
+    report.runs.push({ run: i + 1, scenarios: await measure(ws, deps, settings.purs, settings.copies, settings.npmCache, i) })
     if (!settings.keep) {
       rmSync(ws.directory, { recursive: true, force: true })
       workspaces.delete(ws.directory)
