@@ -1,99 +1,74 @@
-// Persist only successful TypeScript batches. PureScript still infers the
-// current arguments and rechecks the returned types before emitting code.
-import { createHash, randomUUID } from "node:crypto"
+// Trusted build output. The digest detects stale inputs and accidental damage
+// before we interpret a snapshot or reuse generated JavaScript.
+import { createHash, hash, randomUUID } from "node:crypto"
 import { lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
-import { basename, dirname, join, resolve } from "node:path"
+import { basename, dirname, join } from "node:path"
 import ts from "typescript"
 import { checkBatch, options, type BatchRequest, type CallBatchResult } from "./checker.ts"
-import type { NpmProject } from "./project.ts"
+import type { NpmProject, ProjectSnapshot } from "./project.ts"
 
 type Success = Extract<CallBatchResult, { js: string }>
+type Entry = { digest: string, snapshot: ProjectSnapshot, response: Success }
 const maxBytes = 8 * 1024 * 1024
-
-// Fingerprint the actual worker (including a custom entry point), checker
-// and TypeScript implementation once per process. The version alone misses
-// local edits to the checker or a patched compiler.
-function toolchain(): string {
-  const hash = createHash("sha256")
-  const compiler = import.meta.resolve("typescript")
-  hash.update(JSON.stringify([process.version, process.platform, process.arch, process.execArgv,
-    process.env.NODE_OPTIONS, ts.version, compiler, import.meta.url, process.argv[1]]))
-  for (const file of ["checker.ts", "worker.ts", "project.ts", "cache.ts"]) {
-    hash.update(readFileSync(new URL(file, import.meta.url)))
-  }
-  hash.update(readFileSync(new URL(compiler)))
-  if (process.argv[1]) hash.update(readFileSync(process.argv[1]))
-  return hash.digest("hex")
-}
-
-// The checksum binds the dependency snapshot and complete response to this
-// request. The cache, like other generated output, belongs to the local build.
-function checksum(key: string, snapshot: unknown, response: Success): string {
-  return createHash("sha256").update(key).update(JSON.stringify([snapshot, response])).digest("hex")
-}
 
 export class BatchCache {
   readonly #root: string
   readonly #toolchain?: string
 
   constructor(root: string) {
-    this.#root = resolve(root)
+    this.#root = root
     try {
-      this.#toolchain = toolchain()
+      const compiler = import.meta.resolve("typescript")
+      const id = createHash("sha256").update(JSON.stringify([process.version, process.platform, process.arch,
+        process.execArgv, process.env.NODE_OPTIONS, ts.version, ts.sys.useCaseSensitiveFileNames,
+        compiler, options, import.meta.url, process.argv[1]]))
+      for (const file of ["checker.ts", "worker.ts", "project.ts", "cache.ts", compiler]) {
+        id.update(readFileSync(new URL(file, import.meta.url)))
+      }
+      if (process.argv[1]) id.update(readFileSync(process.argv[1]))
+      this.#toolchain = id.digest("hex")
     } catch {
-      // Type checking can continue without reuse when a script is unreadable.
+      // No reuse when we can't identify the checker.
     }
   }
 
-  check(directory: string, request: BatchRequest, project: NpmProject): CallBatchResult & { cache: "hit" | "miss" } {
-    const path = join(this.#root, basename(directory) + ".json")
-    const eligible = this.#toolchain && dirname(directory) === dirname(this.#root)
-    const key = JSON.stringify([this.#toolchain, options, directory, request])
-    if (eligible) {
-      const response = this.#read(path, key, project)
-      if (response) return { ...response, cache: "hit" }
-    }
+  check(directory: string, request: BatchRequest, project: NpmProject) {
+    const root = this.#root
+    const path = join(root, basename(directory) + ".json")
+    const enabled = this.#toolchain && dirname(directory) === dirname(root)
+    const checksum = (snapshot: ProjectSnapshot, response: Success) =>
+      hash("sha256", JSON.stringify([this.#toolchain, directory, request, snapshot, response]))
 
-    let program: ts.Program | undefined
-    const result = checkBatch(directory, request, project, checked => { program = checked })
-    if (eligible && program && "js" in result) {
+    if (enabled) {
       try {
-        const snapshot = project.capture(program)
-        if (snapshot) this.#write(path, key, snapshot, result)
+        const stat = lstatSync(path)
+        if (stat.isFile() && stat.size <= maxBytes && lstatSync(root).isDirectory()) {
+          const { digest, snapshot, response } = JSON.parse(readFileSync(path, "utf8")) as Entry
+          if (digest === checksum(snapshot, response) && project.isCurrent(snapshot)) {
+            return { ...response, cache: "hit" as const }
+          }
+        }
       } catch {
-        // The current check succeeded. Missing or read-only storage is fine.
+        // Missing or damaged entries get checked again.
       }
     }
-    return { ...result, cache: "miss" }
-  }
 
-  #read(path: string, key: string, project: NpmProject): Success | undefined {
-    try {
-      if (!lstatSync(this.#root).isDirectory()) return
-      const stat = lstatSync(path)
-      if (!stat.isFile() || stat.size > maxBytes) return
-      const { digest, snapshot, response } = JSON.parse(readFileSync(path, "utf8"))
-      if (typeof response?.js !== "string" || checksum(key, snapshot, response) !== digest) return
-      if (project.isCurrent(snapshot)) return response
-    } catch {
-      // Missing, damaged or obsolete entries are ordinary misses.
+    let snapshot: ProjectSnapshot | undefined
+    const response = checkBatch(directory, request, project, program => { snapshot = project.capture(program) })
+    if (enabled && snapshot && "js" in response) {
+      const temporary = path + "." + randomUUID()
+      try {
+        const data = JSON.stringify({ digest: checksum(snapshot, response), snapshot, response })
+        mkdirSync(root, { recursive: true, mode: 0o700 })
+        if (Buffer.byteLength(data) <= maxBytes && lstatSync(root).isDirectory()) {
+          writeFileSync(temporary, data, { flag: "wx", mode: 0o600 })
+          renameSync(temporary, path)
+        }
+      } catch {
+        // Cache storage is optional, including cleanup on read-only volumes.
+        try { rmSync(temporary, { force: true }) } catch {}
+      }
     }
-    return undefined
-  }
-
-  #write(path: string, key: string, snapshot: unknown, response: Success): void {
-    const data = JSON.stringify({ digest: checksum(key, snapshot, response), snapshot, response })
-    if (Buffer.byteLength(data) > maxBytes) return
-    mkdirSync(this.#root, { recursive: true, mode: 0o700 })
-    if (!lstatSync(this.#root).isDirectory()) return
-    // Concurrent builds must never see a partially written entry. A newer
-    // result for a different input simply fails the next request's checksum.
-    const temporary = path + "." + randomUUID()
-    try {
-      writeFileSync(temporary, data, { flag: "wx", mode: 0o600 })
-      renameSync(temporary, path)
-    } finally {
-      rmSync(temporary, { force: true })
-    }
+    return { ...response, cache: "miss" as const }
   }
 }

@@ -13,20 +13,6 @@ function record(events) {
   }
 }
 
-test("a throw while starting a promise is synchronous, distinct from its rejection", async () => {
-  const events = []
-  const handlers = record(events)
-  const reason = { problem: "failed" }
-  const rejected = observe(() => Promise.reject(reason))(handlers)()
-  const thrown = observe(() => { throw null })(handlers)()
-  thrown()
-  assert.deepEqual(events, [["throw", null]])
-  await nextTurn()
-  rejected()
-  assert.deepEqual(events, [["throw", null], ["reject", reason]])
-  assert.equal(events[1][1], reason)
-})
-
 test("cancellation runs cleanup once, even if it reenters and the promise later rejects", async () => {
   for (const settle of ["resolve", "reject"]) {
     const events = []

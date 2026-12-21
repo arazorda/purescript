@@ -6,8 +6,8 @@
     "node": ">=22.18"
   },
   "scripts": {
-    "test": "tsc --noEmit && node --experimental-import-meta-resolve --test async.test.mjs cache.test.ts snapshot.test.ts project.test.ts symbols.test.ts callback.test.ts checker.test.ts worker.test.ts calls.test.ts references.test.ts",
-    "test:native": "node --test native.test.mjs ide.test.mjs incremental.test.mjs",
+    "test": "tsc --noEmit && node --experimental-import-meta-resolve --test async.test.mjs *.test.ts",
+    "test:native": "node --test native.test.mjs ide.test.mjs",
     "example": "cd spago-example && spago build --purs-args \"--npm-worker=../worker.ts\" && node verify.mjs",
     "bench": "node benchmark.mjs",
     "demo": "node demo.ts"

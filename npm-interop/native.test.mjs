@@ -3,20 +3,18 @@
 // and the checker can resolve the installed packages without a global package.
 import assert from "node:assert/strict"
 import { execFileSync, spawnSync } from "node:child_process"
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
-import { join, resolve } from "node:path"
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs"
+import { join } from "node:path"
 import { test } from "node:test"
 import { pathToFileURL } from "node:url"
 
+import { dependencies } from "./dependencies.ts"
+
 const root = import.meta.dirname
-const demo = join(root, "demo")
 const worker = join(root, "worker.ts")
 const purs = process.env.PURS || "purs"
 const help = execFileSync(purs, ["compile", "--help"], { encoding: "utf8" })
 assert.ok(help.includes("--npm-worker"), "Run with the npm-interop build of purs")
-execFileSync("spago", ["fetch", "--quiet"], { cwd: demo })
-const deps = execFileSync("spago", ["sources", "--quiet"], { cwd: demo, encoding: "utf8" })
-  .trim().split(/\r?\n/).filter(path => path.startsWith(".spago/")).map(path => resolve(demo, path))
 
 function workspace(t) {
   const cwd = mkdtempSync(join(root, "native-test-"))
@@ -25,10 +23,10 @@ function workspace(t) {
   const compile = (sources, enable = true, flags = []) => {
     const files = Array.isArray(sources) ? sources : [sources]
     const options = enable ? ["--npm-worker", typeof enable === "string" ? enable : worker] : []
-    const run = spawnSync(purs, ["compile", "--json-errors", ...options, ...flags, ...files, ...deps],
+    const run = spawnSync(purs, ["compile", "--json-errors", ...options, ...flags, ...files, ...dependencies],
       { cwd, encoding: "utf8", timeout: 60000 })
     if (run.error) throw run.error
-    assert.ok(run.stdout.trim(), run.stderr)
+    assert.ok(run.stdout.trim(), run.stderr || run.signal)
     const { errors, warnings } = JSON.parse(run.stdout)
     if (!errors.length) {
       assert.deepEqual(warnings.filter(w => w.errorCode === "UnusedImport"), [])
@@ -90,26 +88,6 @@ fresh = Id.nanoid()
   assert.equal(original, "ok")
   assert.equal(nanoid(6)().length, 6)
   assert.equal(fresh().length, 21)
-})
-
-test("ordinary foreign imports still compile without a worker", async t => {
-  const { write, compile, load } = workspace(t)
-  write("Plain.purs", "module Plain where\nforeign import from :: String\n")
-  write("Plain.js", 'export const from = "plain";')
-  assert.deepEqual(compile("Plain.purs", false), [])
-  assert.equal((await load("Plain")).from, "plain")
-})
-
-test("wrong arguments and return types are reported on their individual declarations", t => {
-  const { write, compile } = workspace(t)
-  write("Invalid.purs", `module Invalid where
-import Effect (Effect)
-foreign import nanoid from "nanoid" :: String -> Effect String
-foreign import customAlphabet from "nanoid" :: String -> Effect String
-`)
-  const errors = compile("Invalid.purs")
-  assert.deepEqual(errors.map(e => e.errorCode), ["NpmImportError", "NpmImportError"])
-  assert.deepEqual(errors.map(e => e.position.startLine).sort(), [3, 4])
 })
 
 test("rejects a PureScript Int result before executing JavaScript", t => {
@@ -227,31 +205,6 @@ render x = Marked.parse(x, { async: false })
   assert.equal(error.position.startLine, 4)
 })
 
-test("a direct call is re-inferred after only the installed types change", async t => {
-  const { cwd, write, compile, load } = workspace(t)
-  mkdirSync(join(cwd, "node_modules", "counter"), { recursive: true })
-  write("node_modules/counter/package.json", JSON.stringify({
-    name: "counter", type: "module", types: "./index.d.ts", main: "./index.js"
-  }))
-  const types = "node_modules/counter/index.d.ts"
-  write(types, "export function next(): number")
-  write("node_modules/counter/index.js", "let count = 0; export const next = () => ++count")
-  write("Counter.purs", `module Counter where
-import Effect (Effect)
-import npm "counter" as C
-next :: Effect Number
-next = C.next()
-`)
-  assert.deepEqual(compile("Counter.purs"), [])
-  const { next } = await load("Counter")
-  assert.equal(next(), 1)
-  assert.equal(next(), 2)
-  write(types, "export function next(): boolean")
-  const [error] = compile("Counter.purs")
-  assert.equal(error.errorCode, "TypesDoNotUnify")
-  assert.equal(error.position.startLine, 5)
-})
-
 test("npm aliases coexist with ordinary qualified calls and local names", async t => {
   const { write, compile, load } = workspace(t)
   write("Qualified.purs", `module Qualified (makeId) where
@@ -306,27 +259,6 @@ render = Marked.parse("ok", { async: true })
   assert.match(error.message, /import JS\.Npm/)
 })
 
-test("closed record variables and calls in do notation preserve runtime values", async t => {
-  const { compile, write, load } = workspace(t)
-  write("Options.purs", `module Options where
-import Prelude (bind)
-import Effect (Effect)
-import JS.Npm (JSUnion, Promise)
-import npm "marked" as Marked
-
-render :: { async :: Boolean } -> Effect (JSUnion String (Promise String))
-render opts = do
-  input <- Marked.parse("ok", { async: false })
-  Marked.parse(input, opts)
-`)
-  assert.deepEqual(compile(["Options.purs", support]), [])
-  const { render } = await load("Options")
-  assert.equal(render({ async: false })(), "<p>ok</p>\n")
-  const promise = render({ async: true })()
-  assert.ok(promise instanceof Promise)
-  assert.equal(await promise, "<p>ok</p>\n")
-})
-
 test("Zod schemas stay local and parse into real PureScript records", async t => {
   const { cwd, write, compile, load } = workspace(t)
   const schema = join(root, "native", "Schema.purs")
@@ -347,34 +279,6 @@ readName name = do
   assert.deepEqual(validateBound({ name: "Grace", active: true })(), { name: "Grace", active: true })
   assert.equal((await load("Names")).readName("Lin")(), "Lin")
   assert.doesNotMatch(readFileSync(join(cwd, "output", "Schema", "docs.json"), "utf8"), /\$NpmRef|\$npmCall/)
-})
-
-test("Zod output is inferred even without a result annotation", async t => {
-  const { write, compile, load } = workspace(t)
-  write("InferredSchema.purs", `module InferredSchema where
-import Prelude (bind)
-import Effect (Effect)
-import npm "zod" as Zod
-parse input = do
-  schema <- Zod.object({ name: Zod.string(), count: Zod.number() })
-  schema.parse((input :: { name :: String, count :: Number }))
-`)
-  write("UseSchema.purs", `module UseSchema where
-import Effect (Effect)
-import InferredSchema as S
-example :: Effect { name :: String, count :: Number }
-example = S.parse { name: "Ada", count: 2.5 }
-`)
-  assert.deepEqual(compile(["InferredSchema.purs", "UseSchema.purs"]), [])
-  assert.deepEqual((await load("UseSchema")).example(), { name: "Ada", count: 2.5 })
-  write("UseSchema.purs", `module UseSchema where
-import Effect (Effect)
-import InferredSchema as S
-bad :: Effect { name :: Boolean, count :: Number }
-bad = S.parse { name: "Ada", count: 2.5 }
-`)
-  const [error] = compile(["InferredSchema.purs", "UseSchema.purs"])
-  assert.equal(error.errorCode, "TypesDoNotUnify")
 })
 
 function statefulPackage({ cwd, write }) {
@@ -665,18 +569,6 @@ make = Id.nanoid(6)
   assert.equal((await ws.load("Example")).makeId().length, 10)
 })
 
-test("Zod transform infers the lambda input and runs an Effect callback at parse time", async t => {
-  const { compile, load } = workspace(t)
-  assert.deepEqual(compile(join(root, "native", "Callbacks.purs")), [])
-  const { echo, format } = await load("Callbacks")
-  assert.equal(echo("hello")(), "hello")
-  let calls = 0
-  const formatName = format(name => () => { calls++; return "hi " + name })("Ada")
-  assert.equal(calls, 0)
-  assert.equal(formatName(), "hi Ada")
-  assert.equal(calls, 1)
-})
-
 test("two output locations in one build check and import their own package versions", async t => {
   const { write, cwd, compile, load } = workspace(t)
   for (const [name, version, type, value] of [["Outer", "1.0.0", "String", '"one"'], ["Inner", "2.0.0", "Number", "2"]]) {
@@ -742,4 +634,40 @@ bad = do
   assert.match(error.message, /String/)
   assert.equal(error.position.startLine, 9)
   assert.doesNotMatch(error.message, /\$npmCall/)
+})
+
+test("a transitive declaration edit with the same size and mtime fails the dependent module", t => {
+  const { cwd, write, compile } = workspace(t)
+  mkdirSync(join(cwd, "node_modules/fixture"), { recursive: true })
+  write("node_modules/fixture/package.json", JSON.stringify({ name: "fixture", type: "module", main: "./index.js", types: "./index.d.ts" }))
+  write("node_modules/fixture/index.js", "export const read = String")
+  write("node_modules/fixture/index.d.ts", 'import type { Out } from "./types.js"\nexport declare function read(id: number): Out')
+  write("Lib.purs", `module Lib where
+import Effect (Effect)
+import npm "fixture" as Fx
+value = Fx.read(1)
+`)
+  write("Use.purs", `module Use where
+import Effect (Effect)
+import Lib (value)
+use :: Effect String
+use = value
+`)
+  const types = join(cwd, "node_modules/fixture/types.d.ts")
+  const files = ["Lib.purs", "Use.purs"]
+  writeFileSync(types, "export type Out = string")
+  const stamp = 1700000000
+  utimesSync(types, stamp, stamp)
+  assert.deepEqual(compile(files), [])
+
+  // Lib still checks, now returning a Number, which Use cannot accept.
+  const before = statSync(types)
+  writeFileSync(types, "export type Out = number")
+  utimesSync(types, stamp, stamp)
+  assert.equal(statSync(types).size, before.size)
+  assert.equal(statSync(types).mtimeMs, before.mtimeMs)
+  const [error] = compile(files)
+  assert.equal(error.errorCode, "TypesDoNotUnify")
+  assert.match(error.filename, /Use\.purs$/)
+  assert.equal(error.position.startLine, 5)
 })

@@ -3,17 +3,21 @@ import { execFileSync } from "node:child_process"
 import { writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { pathToFileURL } from "node:url"
-import { compileImport } from "./checker.ts"
+import { dependencies } from "./dependencies.ts"
+import { checkBatch } from "./checker.ts"
+import { NpmProject } from "./project.ts"
 
 const demo = join(import.meta.dirname, "demo")
 const output = join(demo, "output", "Example")
 
 // Stand-in for the signature that purs will supply from Example.purs.
-const js = compileImport(output, {
-  specifier: "nanoid", name: "nanoid", args: ["Int"], result: "String"
-})
-writeFileSync(join(demo, "src", "Example.js"), js)
-execFileSync("spago", ["build", "--strict"], { cwd: demo, stdio: "inherit" })
+const result = checkBatch(output, { imports: [
+  { specifier: "nanoid", name: "nanoid", args: ["Int"], result: "String" },
+] }, new NpmProject())
+if ("errors" in result) throw new Error(result.errors.map(e => e.message).join("\n"))
+writeFileSync(join(demo, "src", "Example.js"), result.js)
+execFileSync("purs", ["compile", "src/Example.purs", ...dependencies],
+  { cwd: demo, stdio: "inherit" })
 
 const { makeId } = await import(pathToFileURL(join(output, "index.js")).href)
 assert.equal(typeof makeId, "function")

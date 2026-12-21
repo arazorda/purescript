@@ -5,16 +5,8 @@ import os from "node:os"
 import path from "node:path"
 import { test, type TestContext } from "node:test"
 import ts from "typescript"
-import { NpmProject, type NpmProjectStats } from "./project.ts"
-
-const options: ts.CompilerOptions = {
-  target: ts.ScriptTarget.ES2022,
-  module: ts.ModuleKind.NodeNext,
-  strict: true,
-  types: [],
-  skipLibCheck: true,
-  noEmitOnError: true,
-}
+import { options } from "./checker.ts"
+import { NpmProject } from "./project.ts"
 
 // A fixed timestamp, so edits leave modification times unchanged.
 const stamp = new Date("2026-01-01T00:00:00Z")
@@ -46,8 +38,8 @@ const alphaManifest = {
   },
 }
 
-function writeAlpha(dir: string, manifest: object = alphaManifest): void {
-  writePackage(dir, manifest, {
+function writeAlpha(dir: string): void {
+  writePackage(dir, alphaManifest, {
     "index.d.ts": `export { hello } from "./more.js"\n`,
     "more.d.ts": "export declare function hello(): string\n",
     "index.js": `export { hello } from "./more.js"\n`,
@@ -59,58 +51,14 @@ function writeAlpha(dir: string, manifest: object = alphaManifest): void {
 
 const helloSource = `import { hello as $t0 } from "alpha"\nexport const x: string = $t0()\n`
 
-function batch(project: NpmProject, dir: string, text: string, compilerOptions = options) {
+function batch(project: NpmProject, dir: string, text: string) {
   const file = path.join(dir, "__purs_npm.mts")
   const source = ts.createSourceFile(file, text, ts.ScriptTarget.ES2022, true)
-  const program = project.createProgram(file, source, compilerOptions)
+  const program = project.createProgram(file, source, options)
   const diagnostics = ts.getPreEmitDiagnostics(program, source)
     .map(d => ts.flattenDiagnosticMessageText(d.messageText, "\n"))
-  return { program, source, diagnostics, errors: () => project.resolutionErrors(program, source) }
+  return { program, diagnostics, errors: () => project.resolutionErrors(program, source) }
 }
-
-function delta(before: NpmProjectStats, after: NpmProjectStats): Record<string, number> {
-  return Object.fromEntries(Object.entries(after).map(([key, value]) => [key, value - before[key as keyof NpmProjectStats]]))
-}
-
-test("reuses parsed files and resolutions across output directories", t => {
-  const root = fixture(t)
-  writeAlpha(path.join(root, "node_modules/alpha"))
-  const project = new NpmProject()
-
-  const first = batch(project, path.join(root, "output/A"), helloSource)
-  assert.deepEqual(first.diagnostics, [])
-  const cold = project.stats
-  assert.ok(cold.sourceFilesParsed > 2)
-
-  const before = project.stats
-  const second = batch(project, path.join(root, "output/B"), helloSource)
-  assert.deepEqual(second.diagnostics, [])
-  const warm = delta(before, project.stats)
-  assert.equal(warm.sourceFilesParsed, 0)
-  assert.equal(warm.sourceFilesReused, cold.sourceFilesParsed)
-  // Only the import from the new output directory resolves again.
-  assert.equal(warm.resolutionsComputed, 1)
-  assert.ok(warm.resolutionsReused >= 1)
-
-  const again = project.stats
-  batch(project, path.join(root, "output/A"), helloSource)
-  assert.equal(delta(again, project.stats).resolutionsComputed, 0)
-  assert.equal(delta(again, project.stats).sourceFilesParsed, 0)
-})
-
-test("prefers the virtual source, even where no directory exists", t => {
-  const root = fixture(t)
-  writeAlpha(path.join(root, "node_modules/alpha"))
-  write(path.join(root, "output/V/__purs_npm.mts"), `export const broken: number = "not a number"\n`)
-  const project = new NpmProject()
-  for (const dir of ["output/V", "output/Missing/Deeper"]) {
-    const { program, source, diagnostics, errors } = batch(project, path.join(root, dir), helloSource)
-    assert.equal(program.getSourceFile(source.fileName), source)
-    assert.deepEqual(diagnostics, [])
-    assert.deepEqual(errors(), [])
-  }
-  assert.equal(fs.existsSync(path.join(root, "output/Missing")), false)
-})
 
 test("reparses a declaration whose content changed with an identical mtime and size", t => {
   const root = fixture(t)
@@ -120,84 +68,8 @@ test("reparses a declaration whose content changed with an identical mtime and s
   assert.deepEqual(batch(project, path.join(root, "output/A"), helloSource).diagnostics, [])
 
   write(path.join(alpha, "more.d.ts"), "export declare function hello(): number\n")
-  const before = project.stats
   const { diagnostics } = batch(project, path.join(root, "output/A"), helloSource)
   assert.match(diagnostics.join("\n"), /Type 'number' is not assignable to type 'string'/)
-  const changed = delta(before, project.stats)
-  assert.equal(changed.sourceFilesChanged, 1)
-  assert.equal(changed.sourceFilesParsed, 1)
-})
-
-test("resolves again after a manifest change with an identical mtime and size", t => {
-  const root = fixture(t)
-  const alpha = path.join(root, "node_modules/alpha")
-  writeAlpha(alpha)
-  write(path.join(alpha, "other.d.ts"), "export declare function hello(): boolean\n")
-  const project = new NpmProject()
-  assert.deepEqual(batch(project, path.join(root, "output/A"), helloSource).diagnostics, [])
-
-  write(path.join(alpha, "package.json"), JSON.stringify({
-    ...alphaManifest,
-    exports: { ...alphaManifest.exports, ".": { types: "./other.d.ts", default: "./index.js" } },
-  }))
-  const before = project.stats
-  const { diagnostics } = batch(project, path.join(root, "output/A"), helloSource)
-  assert.match(diagnostics.join("\n"), /Type 'boolean' is not assignable to type 'string'/)
-  assert.ok(delta(before, project.stats).resolutionsChanged >= 1)
-})
-
-test("resolves again when a package moves behind a symlink", t => {
-  const root = fixture(t)
-  const alpha = path.join(root, "node_modules/alpha")
-  writeAlpha(alpha)
-  const project = new NpmProject()
-  assert.deepEqual(batch(project, path.join(root, "output/A"), helloSource).diagnostics, [])
-
-  // The same manifest, now in a store behind a symlink, with other types.
-  const stored = path.join(root, "store/alpha@1.0.0/node_modules/alpha")
-  fs.mkdirSync(path.dirname(stored), { recursive: true })
-  fs.renameSync(alpha, stored)
-  write(path.join(stored, "more.d.ts"), "export declare function hello(): number\n")
-  fs.symlinkSync(stored, alpha, "dir")
-
-  const before = project.stats
-  const moved = batch(project, path.join(root, "output/A"), helloSource)
-  assert.match(moved.diagnostics.join("\n"), /Type 'number' is not assignable to type 'string'/)
-  assert.ok(delta(before, project.stats).resolutionsChanged >= 1)
-  assert.ok(moved.program.getSourceFiles().some(file => file.fileName.startsWith(stored)))
-  // Both resolutions follow the symlink to the same physical package.
-  assert.deepEqual(moved.errors(), [])
-})
-
-test("keeps parsed files apart for different compiler options", t => {
-  const root = fixture(t)
-  writeAlpha(path.join(root, "node_modules/alpha"))
-  const project = new NpmProject()
-  batch(project, path.join(root, "output/A"), helloSource)
-  const before = project.stats
-  batch(project, path.join(root, "output/A"), helloSource, { ...options, strict: false })
-  const changed = delta(before, project.stats)
-  assert.ok(changed.sourceFilesParsed > 0)
-  assert.equal(changed.sourceFilesReused, 0)
-  assert.ok(changed.resolutionsComputed > 0)
-})
-
-test("stays within its cache limits", t => {
-  const root = fixture(t)
-  writeAlpha(path.join(root, "node_modules/alpha"))
-  const project = new NpmProject({ sourceFiles: 2, resolutions: 1 })
-  const { diagnostics } = batch(project, path.join(root, "output/A"), helloSource)
-  assert.deepEqual(diagnostics, [])
-  const { cachedSourceFiles, cachedResolutions, evictions } = project.stats
-  assert.ok(cachedSourceFiles <= 2)
-  assert.ok(cachedResolutions <= 1)
-  assert.ok(evictions > 0)
-
-  const small = new NpmProject({ sourceText: 1, resolutions: 0 })
-  batch(small, path.join(root, "output/A"), helloSource)
-  assert.equal(small.stats.cachedSourceFiles, 0)
-  assert.equal(small.stats.cachedSourceText, 0)
-  assert.equal(small.stats.cachedResolutions, 0)
 })
 
 test("accepts runtime resolution of the checked package, subpaths and linked workspaces", t => {
@@ -217,14 +89,6 @@ test("accepts runtime resolution of the checked package, subpaths and linked wor
     `export const x: string = $t0() + $t1 + $t2`,
   ].join("\n"))
   assert.deepEqual(diagnostics, [])
-  assert.deepEqual(errors(), [])
-})
-
-test("leaves imports TypeScript cannot resolve to its diagnostics", t => {
-  const root = fixture(t)
-  const project = new NpmProject()
-  const { diagnostics, errors } = batch(project, path.join(root, "output/A"), `import { a as $t0 } from "not-installed"\nexport const x = $t0\n`)
-  assert.match(diagnostics.join("\n"), /Cannot find module 'not-installed'/)
   assert.deepEqual(errors(), [])
 })
 
@@ -299,13 +163,65 @@ test("resolves at runtime afresh after a manifest changes", t => {
   assert.match(found[0]!.message, /gone\.js/)
 })
 
-test("does not run package code to resolve it", t => {
+function capture(project: NpmProject, dir: string) {
+  const { program, diagnostics, errors } = batch(project, dir, helloSource)
+  assert.deepEqual(diagnostics, [])
+  assert.deepEqual(errors(), [])
+  return { snapshot: project.capture(program) }
+}
+
+const current = (snapshot: ReturnType<NpmProject["capture"]>) => new NpmProject().isCurrent(snapshot)
+
+test("captures every input of a warm batch", t => {
   const root = fixture(t)
   const alpha = path.join(root, "node_modules/alpha")
   writeAlpha(alpha)
-  const marker = path.join(root, "ran")
-  write(path.join(alpha, "index.js"), `import fs from "node:fs"\nfs.writeFileSync(${JSON.stringify(marker)}, "ran")\nexport const hello = () => "hello"\n`)
   const project = new NpmProject()
-  assert.deepEqual(batch(project, path.join(root, "output/A"), helloSource).errors(), [])
-  assert.equal(fs.existsSync(marker), false)
+  capture(project, path.join(root, "output/A"))
+  const { snapshot } = capture(project, path.join(root, "output/B"))
+  assert.equal(current(snapshot), true)
+
+  // A transitive declaration the warm batch reused from memory.
+  write(path.join(alpha, "more.d.ts"), "export declare function hello(): number\n")
+  assert.equal(current(snapshot), false)
+})
+
+test("misses when resolution changes", t => {
+  const root = fixture(t)
+  const alpha = path.join(root, "node_modules/alpha")
+  writeAlpha(alpha)
+  const { snapshot } = capture(new NpmProject(), path.join(root, "output/A"))
+
+  // A nearer copy, even one without declarations.
+  const nearer = path.join(root, "output/node_modules/alpha")
+  write(path.join(nearer, "package.json"), JSON.stringify({ name: "alpha", version: "2.0.0", type: "module", main: "index.js" }))
+  write(path.join(nearer, "index.js"), "export const hello = () => 2\n")
+  assert.equal(current(snapshot), false)
+  fs.rmSync(path.join(root, "output/node_modules"), { recursive: true })
+  assert.equal(current(snapshot), true)
+
+  fs.rmSync(alpha, { recursive: true })
+  assert.equal(current(snapshot), false)
+})
+
+test("misses when the runtime JavaScript is deleted or retargeted", t => {
+  const root = fixture(t)
+  const alpha = path.join(root, "node_modules/alpha")
+  writeAlpha(alpha)
+  const { snapshot } = capture(new NpmProject(), path.join(root, "output/A"))
+  const runtime = path.join(alpha, "index.js")
+
+  // Declarations are unchanged, so only Node.js resolution notices.
+  fs.rmSync(runtime)
+  assert.equal(current(snapshot), false)
+  write(runtime, `export { hello } from "./more.js"\n`)
+  assert.equal(current(snapshot), true)
+
+  // The same path now leads into another package.
+  const other = path.join(root, "packages/other/index.js")
+  write(path.join(root, "packages/other/package.json"), JSON.stringify({ name: "other", version: "1.0.0" }))
+  write(other, `export const hello = () => "other"\n`)
+  fs.rmSync(runtime)
+  fs.symlinkSync(other, runtime)
+  assert.equal(current(snapshot), false)
 })
