@@ -13,8 +13,8 @@
 -- project by a Node worker (@npm-interop/worker.ts@). The worker also emits the
 -- ESM adapters that implement them.
 --
--- Wire protocol: the worker is run as @node -- <worker>@. It reads one UTF-8
--- JSON request from stdin until EOF, with one or both arrays. Imports
+-- Wire protocol: a session exchanges one UTF-8 JSON object per line, with
+-- one or both arrays in each request. Imports
 --
 -- > { directory: string
 -- > , imports: [{ specifier: string, name: string
@@ -30,12 +30,17 @@
 -- >     | { literal: boolean | string | number }
 -- >     | { record: { [key: string]: Arg } }
 -- >     | { ref: number } | { invoke: number }
+-- >     | { callback: { args: (Primitive | null)[], result: Primitive | "Unit" | { param: number }, effect: boolean } }
 --
 -- are answered by @{ js: string, results: Result[] }@ in request order, where
 --
--- > Result = "String" | "Number" | "Boolean" | { promise: Result }
+-- > Result = "String" | "Number" | "Boolean" | "Unit" | { promise: Result }
 -- >        | { union: [Result, Result] } | { record: { [key: string]: Result } }
 -- >        | { opaque: number }
+--
+-- A callback's @null@ inputs come from the library's contextual type. The
+-- response includes @callbacks: [{ index, arg, args }]@ for these batches,
+-- giving every callback's primitive inputs. Argument indices omit receivers.
 --
 -- A @ref@ passes the value an earlier call returned, an @invoke@ passes an
 -- earlier call's effect, run once when the enclosing call runs, and a
@@ -54,11 +59,11 @@ module Language.PureScript.Make.Npm (compileNpmImports, resolveNpmCalls) where
 import Prelude
 
 import Control.Applicative ((<|>))
-import Control.Concurrent.Async.Lifted (concurrently)
-import Control.Exception (IOException, finally, throwIO, try)
+import Control.Exception (IOException, try)
+import Control.Monad (unless)
 import Control.Monad.Error.Class (MonadError(..))
 import Control.Monad.IO.Class (MonadIO(..))
-import Data.Aeson ((.=), (.:), (.:?))
+import Data.Aeson ((.=), (.:), (.:?), (.!=))
 import Data.Aeson qualified as A
 import Data.Aeson.Key qualified as Key
 import Data.Aeson.KeyMap qualified as KM
@@ -67,6 +72,8 @@ import Data.ByteString qualified as B
 import Data.ByteString.Lazy qualified as BL
 import Data.Char (isDigit)
 import Data.Either (partitionEithers)
+import Data.List (findIndex)
+import Data.Map qualified as M
 import Data.List.NonEmpty (NonEmpty(..))
 import Data.Maybe (mapMaybe)
 import Data.Text (Text)
@@ -80,14 +87,15 @@ import Language.PureScript.Constants.Prim qualified as C
 import Language.PureScript.Errors (ErrorMessage(..), ErrorMessageHint(..), MultipleErrors(..), SimpleErrorMessage(..), positionedError)
 import Language.PureScript.Label (Label(..))
 import Language.PureScript.Make.Monad (Make)
+import Language.PureScript.Make.NpmCalls (CallResult)
+import Language.PureScript.Make.NpmSession (NpmSession, runNpmRequest, withNpmSession)
+import Language.PureScript.Environment (function)
 import Language.PureScript.Names (Ident(..), ModuleName(..), ProperName(..), ProperNameType(..), Qualified(..), QualifiedBy(..), runIdent)
 import Language.PureScript.PSString (decodeString, mkString)
 import Language.PureScript.Pretty.Types (prettyPrintType)
 import Language.PureScript.Types (RowListItem(..), SourceType, Type(..), everythingOnTypes, getAnnForType, isREmpty, rowToList)
 import System.Directory (makeAbsolute)
 import System.Exit (ExitCode(..))
-import System.IO (hClose, hSetBinaryMode)
-import System.Process (CreateProcess(..), StdStream(..), proc, waitForProcess, withCreateProcess)
 import Text.Read (readMaybe)
 
 -- | A primitive type supported at the npm boundary.
@@ -110,15 +118,25 @@ data NpmArg
   = ArgPrimitive NpmPrimitive
   | ArgLiteral A.Value
   | ArgRecord [(Text, NpmArg)]
+  | ArgCallback Callback
   -- | The value returned by an earlier call, by its index in the batch.
   | ArgRef Int
   -- | The effect of an earlier call, run once when the enclosing call runs.
   | ArgInvoke Int
   deriving (Show, Eq)
 
+-- An unannotated parameter gets its type from the TypeScript call. A
+-- projected result (e.g. \x -> x) retains its relationship to that input.
+data Callback = Callback [Maybe NpmPrimitive] CallbackReturn Bool
+  deriving (Show, Eq)
+
+data CallbackReturn = Returns NpmPrimitive | ReturnsUnit | Parameter Int
+  deriving (Show, Eq)
+
 -- | The result type of a direct npm call, as reported by the worker.
 data NpmResult
   = ResultPrimitive NpmPrimitive
+  | ResultUnit
   | ResultPromise NpmResult
   | ResultUnion NpmResult NpmResult
   | ResultRecord [(Text, NpmResult)]
@@ -127,10 +145,10 @@ data NpmResult
   deriving (Show, Eq)
 
 -- | Explicit imports alone can be checked after PureScript type checking.
-compileNpmImports :: FilePath -> FilePath -> [Declaration] -> Make Text
-compileNpmImports worker outputDir decls =
+compileNpmImports :: Maybe NpmSession -> FilePath -> FilePath -> [Declaration] -> Make Text
+compileNpmImports session worker outputDir decls =
   -- Without calls there are no opaque results, so the module name is unused.
-  snd <$> resolveNpmCalls worker outputDir (ModuleName "") decls []
+  snd <$> resolveNpmCalls session worker outputDir (ModuleName "") decls []
 
 -- | Send one batch per module, including any declared signatures. Results
 -- are the pure return types in call order and the complete ESM adapter.
@@ -141,28 +159,31 @@ compileNpmImports worker outputDir decls =
 -- An opaque result of call @i@ becomes the type @$NpmRef<i>@ of the given
 -- module.
 resolveNpmCalls
-  :: FilePath
+  :: Maybe NpmSession
+  -> FilePath
   -> FilePath
   -> ModuleName
   -> [Declaration]
   -> [(SourceSpan, Text, Ident, [Expr])]
-  -> Make ([SourceType], Text)
-resolveNpmCalls worker outputDir moduleName decls calls = do
+  -> Make ([CallResult], Text)
+resolveNpmCalls session worker outputDir moduleName decls calls = do
   imports <- either throwError pure (collectNpmImports decls)
-  encoded <- either (throwError . MultipleErrors) pure (collectNpmCalls calls)
+  (encoded, callbacks) <- either (throwError . MultipleErrors) pure (collectNpmCalls calls)
   case map npmSpan imports <> map callSpan calls of
     [] -> pure ([], "")
     first : rest -> do
       let everySpan = first :| rest
       directory <- liftIO $ makeAbsolute outputDir
-      outcome <- invokeWorker worker everySpan (encodeNpmRequest directory imports encoded) $ \o -> do
+      outcome <- invokeWorker session worker everySpan (encodeNpmRequest directory imports encoded) $ \o -> do
         js <- o .: "js"
         results <- if null calls then pure [] else o .: "results"
-        (js,) <$> traverse (uncurry parseResult) (zip [0 ..] results)
+        parsed <- traverse (uncurry parseResult) (zip [0 ..] results)
+        contexts <- parseCallbacks callbacks o
+        pure (js, parsed, contexts)
       case outcome of
-        Right (js, results)
+        Right (js, results, contexts)
           | length results == length calls ->
-              pure (zipWith (resultType moduleName) (map callSpan calls) results, js)
+              pure (zipWith3 (resolveCall contexts) [0 ..] calls results, js)
           | otherwise ->
               throwError . spannedError everySpan $
                 "The npm import checker returned " <> T.pack (show (length results))
@@ -175,6 +196,12 @@ resolveNpmCalls worker outputDir moduleName decls calls = do
             Just "call" -> locateCall index
             _ -> Nothing
   where
+  resolveCall contexts i (ss, spec, _, _) result =
+    let args = M.findWithDefault M.empty i contexts
+        -- A method's receiver is the first argument on the PureScript side.
+        shifted = if T.null spec then M.mapKeysMonotonic (+ 1) args else args
+    in (resultType moduleName ss result, shifted)
+
   callSpan (ss, _, _, _) = ss
   locateImport imports index = case drop index imports of
     i : _ -> Just $ importError i.npmSpan i.npmIdent
@@ -188,13 +215,15 @@ resolveNpmCalls worker outputDir moduleName decls calls = do
 -- @(kind, index, message)@ pairs; otherwise the response object is decoded with the
 -- given parser.
 invokeWorker
-  :: FilePath
+  :: Maybe NpmSession
+  -> FilePath
   -> NonEmpty SourceSpan
   -> BL.ByteString
   -> (A.Object -> Aeson.Parser a)
   -> Make (Either [(Maybe Text, Int, Text)] a)
-invokeWorker worker everySpan request success = do
-  outcome <- liftIO . try $ runWorker worker request
+invokeWorker session worker everySpan request success = do
+  let send active = runNpmRequest active worker request
+  outcome <- liftIO . try $ maybe (withNpmSession send) send session
   case outcome of
     Left (err :: IOException) ->
       failure $ "Could not run the npm import checker " <> T.pack (show worker)
@@ -326,10 +355,10 @@ npmImportSignature declSpan = go []
     ss -> ss
 
 -- | Collect the arguments of every call, or explain every unsupported one.
-collectNpmCalls :: [(SourceSpan, Text, Ident, [Expr])] -> Either [ErrorMessage] [A.Value]
+collectNpmCalls :: [(SourceSpan, Text, Ident, [Expr])] -> Either [ErrorMessage] ([A.Value], M.Map (Int, Int) Callback)
 collectNpmCalls calls =
   case partitionEithers (zipWith collectCall [0 ..] calls) of
-    ([], encoded) -> Right encoded
+    ([], encoded) -> Right (map fst encoded, M.fromList (concatMap snd encoded))
     (errs, _) -> Left (concat errs)
   where
   collectCall index (ss, specifier, name, args) =
@@ -337,10 +366,10 @@ collectNpmCalls calls =
         (targetErrors, target, ordinary) = callTarget index ss specifier args
         (argErrors, encodedArgs) = partitionEithers (map (npmArgument index ss) ordinary)
     in case nameErrors <> [ callError s specifier name msg | (s, msg) <- targetErrors <> argErrors ] of
-      [] -> Right . A.object $ target <>
-        [ "name" .= runIdent name
-        , "args" .= map encodeArg encodedArgs
-        ]
+      [] -> Right
+        ( A.object (target <> ["name" .= runIdent name, "args" .= map encodeArg encodedArgs])
+        , [ ((index, i), cb) | (i, ArgCallback cb) <- zip [0 ..] encodedArgs ]
+        )
       errs -> Left errs
 
   -- A method call (empty specifier) takes its receiver as the first
@@ -375,7 +404,8 @@ npmArgument current = go Nothing
       reference (preferSpan ss' ss) arg
     Literal ss' lit -> literal known (preferSpan ss' ss) lit
     _ -> case known of
-      Just ty -> typeArgument ss ty
+      Just ty | Just _ <- splitFunction ty -> ArgCallback <$> callbackType ss ty
+              | otherwise -> typeArgument ss ty
       Nothing -> Left (ss, "The type of this argument is unknown. " <> annotate)
 
   literal known ss = \case
@@ -392,7 +422,9 @@ npmArgument current = go Nothing
   field known ss (label, e) = do
     key <- labelText ss (Label label)
     value <- go (known >>= recordFieldType (Label label)) ss e
-    pure (key, value)
+    case value of
+      ArgCallback{} -> Left (ss, "Pass callbacks as direct arguments, outside records.")
+      _ -> pure (key, value)
 
   reference ss arg = case arg of
     ArgRef i | i < current -> Right arg
@@ -408,6 +440,79 @@ referenceMarker name =
   decimal digits
     | not (T.null digits), T.all isDigit digits = readMaybe (T.unpack digits)
     | otherwise = Nothing
+
+splitFunction :: SourceType -> Maybe (SourceType, SourceType)
+splitFunction ty = case stripType ty of
+  TypeApp _ (TypeApp _ fn a) b | isConstructor C.Function fn -> Just (stripType a, stripType b)
+  _ -> Nothing
+
+unitType :: Qualified (ProperName 'TypeName)
+unitType = Qualified (ByModuleName (ModuleName "Data.Unit")) (ProperName "Unit")
+
+callbackType :: SourceSpan -> SourceType -> Either (SourceSpan, Text) Callback
+callbackType ss original = collect [] original
+  where
+  collect args ty
+    | Just (a, b) <- splitFunction ty = collect (a : args) b
+    | TypeApp _ eff ret <- ty, isConstructor effectType eff = finish (reverse args) True (stripType ret)
+    | otherwise = finish (reverse args) False ty
+
+  finish args effect ret = do
+    -- The single Unit argument of a nullary JS callback is supplied by the adapter.
+    inputs <- case args of
+      [arg] | effect && isConstructor unitType arg -> pure []
+      _ -> traverse input args
+    result <- case primitiveType ret of
+      Just p -> pure (Returns p)
+      Nothing | effect && isConstructor unitType ret -> pure ReturnsUnit
+              | Just i <- findIndex (sameVariable ret) args -> pure (Parameter i)
+              | otherwise -> Left (ss, "Unsupported callback result " <> pretty ret <> ". Use a primitive, Effect of a primitive or Effect Unit.")
+    pure (Callback inputs result effect)
+
+  input ty = case primitiveType ty of
+    Just NpmInt -> Left (ss, "JavaScript numbers passed to callbacks require Number instead of Int.")
+    Just p -> pure (Just p)
+    Nothing | sameVariable ty ty -> pure Nothing
+            | otherwise -> Left (ss, "Unsupported callback input " <> pretty ty <> ". Use Number, String or Boolean.")
+
+  sameVariable (TUnknown _ a) (TUnknown _ b) = a == b
+  sameVariable (TypeVar _ a) (TypeVar _ b) = a == b
+  sameVariable _ _ = False
+
+-- Check the exact set of callback positions, arities and concrete annotations
+-- before constructing the signatures for the second PureScript pass.
+parseCallbacks :: M.Map (Int, Int) Callback -> A.Object -> Aeson.Parser (M.Map Int (M.Map Int SourceType))
+parseCallbacks expected o = do
+  entries <- o .:? "callbacks" .!= []
+  decoded <- traverse parseEntry entries
+  let signatures = M.fromList decoded
+  unless (M.keysSet signatures == M.keysSet expected && length entries == M.size expected) $
+    fail "missing, duplicate or unexpected callback contexts"
+  pure $ M.fromListWith M.union [ (i, M.singleton j ty) | ((i, j), ty) <- decoded ]
+  where
+  parseEntry = A.withObject "callback context" $ \entry -> do
+    key <- (,) <$> entry .: "index" <*> entry .: "arg"
+    Callback inputs result effect <- maybe (fail "unexpected callback position") pure (M.lookup key expected)
+    actual <- entry .: "args" >>= traverse parseInput
+    unless (length inputs == length actual && and (zipWith (\p a -> maybe True (== a) p) inputs actual)) $
+      fail "inconsistent callback parameters"
+    let args = if null actual then [ctor unitType] else map (ctor . primitiveConstructor) actual
+    ret <- case result of
+      Returns p -> pure (ctor (primitiveConstructor p))
+      ReturnsUnit -> pure (ctor unitType)
+      Parameter i -> case drop i args of
+        t : _ -> pure t
+        [] -> fail "unknown callback result parameter"
+    let body = if effect then TypeApp ann (ctor effectType) ret else ret
+    pure (key, foldr function body args)
+
+  ann = (NullSourceSpan, [])
+  ctor = TypeConstructor ann
+  parseInput = A.withText "callback parameter" $ \case
+    "String" -> pure NpmString
+    "Number" -> pure NpmNumber
+    "Boolean" -> pure NpmBoolean
+    _ -> fail "unsupported callback parameter"
 
 -- | Describe an argument by its inferred type.
 typeArgument :: SourceSpan -> SourceType -> Either (SourceSpan, Text) NpmArg
@@ -471,6 +576,14 @@ encodeArg = \case
   ArgLiteral value -> A.object ["literal" .= value]
   ArgRecord fields -> A.object
     ["record" .= A.object [ Key.fromText key .= encodeArg value | (key, value) <- fields ]]
+  ArgCallback (Callback inputs result effect) -> A.object ["callback" .= A.object
+    [ "args" .= map (fmap primitiveName) inputs
+    , "effect" .= effect
+    , "result" .= case result of
+        Returns p -> A.String (primitiveName p)
+        ReturnsUnit -> A.String "Unit"
+        Parameter i -> A.object ["param" .= i]
+    ]]
   ArgRef i -> A.object ["ref" .= i]
   ArgInvoke i -> A.object ["invoke" .= i]
 
@@ -478,6 +591,8 @@ encodeArg = \case
 -- may be opaque, and it must name its own call.
 parseResult :: Int -> A.Value -> Aeson.Parser NpmResult
 parseResult own = \case
+  A.String "Unit" -> pure ResultUnit
+  A.Object o | [("promise", A.String "Unit")] <- KM.toList o -> pure (ResultPromise ResultUnit)
   A.Object o | [("opaque", value)] <- KM.toList o -> do
     i <- A.parseJSON value
     if i == own
@@ -507,6 +622,7 @@ resultType moduleName ss = go
   where
   ann = (ss, [])
   go = \case
+    ResultUnit -> TypeConstructor ann unitType
     ResultPrimitive p -> TypeConstructor ann (primitiveConstructor p)
     ResultPromise r -> TypeApp ann (TypeConstructor ann npmPromiseType) (go r)
     ResultUnion a b -> TypeApp ann (TypeApp ann (TypeConstructor ann npmUnionType) (go a)) (go b)
@@ -582,29 +698,3 @@ encodeNpmRequest directory imports calls = A.encode $ A.object $
 
 decodeLenient :: B.ByteString -> Text
 decodeLenient = TE.decodeUtf8With TEE.lenientDecode
-
--- | Run @node worker@ with the given stdin, returning the exit code, stdout
--- and stderr as raw bytes, independently of the locale's encoding.
-runWorker :: FilePath -> BL.ByteString -> IO (ExitCode, B.ByteString, B.ByteString)
-runWorker worker input =
-  withCreateProcess process $ \mIn mOut mErr ph ->
-    case (mIn, mOut, mErr) of
-      (Just hIn, Just hOut, Just hErr) -> do
-        mapM_ (`hSetBinaryMode` True) [hIn, hOut, hErr]
-        -- Drain both pipes while sending the request. A checker that exits
-        -- early may close stdin. Prefer its stderr over a broken-pipe error.
-        let send = BL.hPut hIn input `finally` hClose hIn
-        (sent, (stdout, stderr)) <- concurrently
-          (try send :: IO (Either IOException ()))
-          (concurrently (B.hGetContents hOut) (B.hGetContents hErr))
-        code <- waitForProcess ph
-        case (code, sent) of
-          (ExitSuccess, Left err) -> throwIO err
-          _ -> pure (code, stdout, stderr)
-      _ -> throwIO (userError "could not open pipes to the npm import checker")
-  where
-  process = (proc "node" ["--", worker])
-    { std_in = CreatePipe
-    , std_out = CreatePipe
-    , std_err = CreatePipe
-    }

@@ -339,6 +339,7 @@ library
     Language.PureScript.Make.Monad
     Language.PureScript.Make.Npm
     Language.PureScript.Make.NpmCalls
+    Language.PureScript.Make.NpmSession
     Language.PureScript.ModuleDependencies
     Language.PureScript.Names
     Language.PureScript.Options

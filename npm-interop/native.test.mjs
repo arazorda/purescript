@@ -24,9 +24,9 @@ function workspace(t) {
   const write = (path, contents) => writeFileSync(join(cwd, path), contents)
   const compile = (sources, enable = true, flags = []) => {
     const files = Array.isArray(sources) ? sources : [sources]
-    const options = enable ? ["--npm-worker", worker] : []
+    const options = enable ? ["--npm-worker", typeof enable === "string" ? enable : worker] : []
     const run = spawnSync(purs, ["compile", "--json-errors", ...options, ...flags, ...files, ...deps],
-      { cwd, encoding: "utf8" })
+      { cwd, encoding: "utf8", timeout: 60000 })
     if (run.error) throw run.error
     assert.ok(run.stdout.trim(), run.stderr)
     const { errors, warnings } = JSON.parse(run.stdout)
@@ -58,6 +58,7 @@ test("only changing an installed declaration fails the next incremental build at
   write("node_modules/fixture/package.json", JSON.stringify({
     name: "fixture", type: "module", types: "./index.d.ts", main: "./index.js"
   }))
+  write("node_modules/fixture/index.js", "export const read = String")
   const types = "node_modules/fixture/index.d.ts"
   write(types, "export function read(id: number): string")
   write("Upgrade.purs", `module Upgrade where
@@ -386,8 +387,14 @@ function statefulPackage({ cwd, write }) {
       add(x: number, y: number): number
       peek(): number
       label(text: string): string
+      transform(cb: (text: string, n: number) => string): string
     }
     export function create(start: number): Counter
+    export function apply(cb: (text: string) => string): string
+    export function visit(cb: (text: string) => void): string
+    export function ready(cb: () => void): void
+    export function saved(): Promise<void>
+    export function later(mode: string): Promise<string>
     export function read(counter: Counter): number
     export function calls(): number
     export function profile(): { details: { name: string } }
@@ -401,8 +408,18 @@ function statefulPackage({ cwd, write }) {
       add(x, y) { this.n += x + y; return this.n }
       peek() { return this.n }
       label(text) { return text + this.n }
+      transform(cb) { return cb("counter", this.n) }
     }
     export const create = start => new Counter(start)
+    export const apply = cb => cb("hello")
+    export const visit = cb => { cb("a"); cb("b"); return "done" }
+    export const ready = cb => { cb(); return true }
+    export const saved = () => Promise.resolve("discard this")
+    export const later = mode => {
+      if (mode === "throw") throw "sync"
+      if (mode === "reject") return Promise.reject("async")
+      return Promise.resolve(mode)
+    }
     export const read = counter => counter.peek()
     export const calls = () => builds
     export const profile = () => ({ details: { name: "original" }, secret: 42 })
@@ -534,4 +551,195 @@ check = do
   assert.deepEqual(ws.compile("Copy.purs"), [])
   const { check } = await ws.load("Copy")
   assert.deepEqual(check(), { details: { name: "original" } })
+})
+
+test("contextual callbacks work on functions and methods and run effects per invocation", async t => {
+  const ws = workspace(t)
+  statefulPackage(ws)
+  ws.write("Callbacks.purs", `module Callbacks where
+import Effect (Effect)
+import Prelude (Unit, bind)
+import npm "stateful" as Lib
+
+identity :: Effect String
+identity = Lib.apply(\\name -> name)
+
+method :: Effect String
+method = do
+  counter <- Lib.create(3)
+  counter.transform(\\text _ -> text)
+
+visit :: (String -> Effect Unit) -> Effect String
+visit notify = Lib.visit(notify)
+
+ready :: (Unit -> Effect Unit) -> Effect Unit
+ready notify = Lib.ready(notify)
+`)
+  assert.deepEqual(ws.compile("Callbacks.purs"), [])
+  const { identity, method, visit, ready } = await ws.load("Callbacks")
+  assert.equal(identity(), "hello")
+  assert.equal(method(), "counter")
+  const seen = []
+  const capture = text => () => { seen.push(text) }
+  const action = visit(capture)
+  assert.deepEqual(seen, [])
+  assert.equal(action(), "done")
+  assert.equal(ready(capture)(), undefined)
+  assert.deepEqual(seen, ["a", "b", undefined])
+})
+
+test("mismatched callbacks fail at their PureScript call sites", t => {
+  const ws = workspace(t)
+  statefulPackage(ws)
+  ws.write("InvalidCallback.purs", `module InvalidCallback where
+import Effect (Effect)
+import npm "stateful" as Lib
+wrong :: (Boolean -> String) -> Effect String
+wrong f = Lib.apply(f)
+bad :: Effect String
+bad = Lib.apply(\\_ -> false)
+`)
+  const errors = ws.compile("InvalidCallback.purs")
+  assert.deepEqual(errors.map(e => [e.errorCode, e.position.startLine]), [["NpmImportError", 5], ["NpmImportError", 7]])
+})
+
+test("PureScript observes synchronous throws, rejections, success and cancellation separately", async t => {
+  const ws = workspace(t)
+  statefulPackage(ws)
+  ws.write("Observe.purs", `module Observe where
+import Data.Unit (Unit)
+import Effect (Effect)
+import JS.Npm.Async (Reason, observe)
+import npm "stateful" as Lib
+
+run :: String ->
+  { onSuccess :: String -> Effect Unit, onReject :: Reason -> Effect Unit
+  , onThrow :: Reason -> Effect Unit, onCancel :: Effect Unit }
+  -> Effect (Effect Unit)
+run mode = observe (Lib.later(mode))
+
+saved = Lib.saved()
+`)
+  assert.deepEqual(ws.compile(["Observe.purs", join(root, "support", "JS", "Npm.purs"),
+    join(root, "support", "JS", "Npm", "Async.purs")]), [])
+  const { run, saved } = await ws.load("Observe")
+  assert.equal(await saved(), undefined)
+  const events = []
+  const log = kind => value => () => { events.push([kind, value]) }
+  const start = mode => run(mode)({
+    onSuccess: log("success"), onReject: log("reject"), onThrow: log("throw"), onCancel: log("cancel")(mode),
+  })()
+  start("throw")
+  start("reject")
+  start("ok")
+  const cancel = start("late")
+  cancel()
+  cancel()
+  assert.deepEqual(events, [["throw", "sync"], ["cancel", "late"]])
+  await Promise.resolve()
+  assert.deepEqual(events.slice(2), [["reject", "async"], ["success", "ok"]])
+})
+
+test("one lazy worker serves concurrent explicit and inferred modules per compiler process", async t => {
+  const ws = workspace(t)
+  const wrapper = join(ws.cwd, "trace.mjs")
+  ws.write("trace.mjs", `import { appendFileSync } from "node:fs"
+appendFileSync("starts", process.argv[2] + "\\n")
+await import(${JSON.stringify(pathToFileURL(worker).href)})
+`)
+  ws.write("Unrelated.purs", "module Unrelated where\none = 1\n")
+  assert.deepEqual(ws.compile("Unrelated.purs", wrapper), [])
+  const files = [join(root, "native", "Example.purs")]
+  for (const name of ["First", "Second", "Third"]) {
+    ws.write(name + ".purs", `module ${name} where
+import Effect (Effect)
+import npm "nanoid" as Id
+make :: Effect String
+make = Id.nanoid(6)
+`)
+    files.push(name + ".purs")
+  }
+  assert.deepEqual(ws.compile(files, wrapper), [])
+  assert.equal(readFileSync(join(ws.cwd, "starts"), "utf8"), "--stdio\n")
+  for (const name of ["First", "Second", "Third"]) assert.equal((await ws.load(name)).make().length, 6)
+  assert.equal((await ws.load("Example")).makeId().length, 10)
+})
+
+test("Zod transform infers the lambda input and runs an Effect callback at parse time", async t => {
+  const { compile, load } = workspace(t)
+  assert.deepEqual(compile(join(root, "native", "Callbacks.purs")), [])
+  const { echo, format } = await load("Callbacks")
+  assert.equal(echo("hello")(), "hello")
+  let calls = 0
+  const formatName = format(name => () => { calls++; return "hi " + name })("Ada")
+  assert.equal(calls, 0)
+  assert.equal(formatName(), "hi Ada")
+  assert.equal(calls, 1)
+})
+
+test("two output locations in one build check and import their own package versions", async t => {
+  const { write, cwd, compile, load } = workspace(t)
+  for (const [name, version, type, value] of [["Outer", "1.0.0", "String", '"one"'], ["Inner", "2.0.0", "Number", "2"]]) {
+    const dir = join(name === "Inner" ? "output/Inner" : ".", "node_modules", "shared")
+    mkdirSync(join(cwd, dir), { recursive: true })
+    write(join(dir, "package.json"), JSON.stringify({
+      name: "shared", version, type: "module", exports: { types: "./index.d.ts", default: "./index.js" },
+    }))
+    write(join(dir, "index.d.ts"), `export function read(): ${type.toLowerCase()}`)
+    write(join(dir, "index.js"), `export const read = () => ${value}`)
+    write(name + ".purs", `module ${name} where
+import Effect (Effect)
+import npm "shared" as Lib
+read :: Effect ${type}
+read = Lib.read()
+`)
+  }
+  assert.deepEqual(compile(["Inner.purs", "Outer.purs"]), [])
+  assert.equal((await load("Inner")).read(), 2)
+  assert.equal((await load("Outer")).read(), "one")
+})
+
+test("a crashed or malformed worker cannot supply a callback signature", t => {
+  const { cwd, compile, write } = workspace(t)
+  write("Probe.purs", `module Probe where
+import Effect (Effect)
+import npm "sample" as Lib
+probe :: Effect String
+probe = Lib.check(\\x -> x)
+`)
+  for (const [body, problem] of [
+    ['process.stderr.write("x".repeat(200000) + "worker failed", () => process.exit(3))', /worker failed/],
+    ['console.log("not JSON")', /invalid response/],
+    ['console.log(JSON.stringify({ js: "", results: ["String"] }))', /missing.*callback contexts/],
+  ]) {
+    write("stub.mjs", `process.stdin.once("data", () => {
+      process.stdin.pause()
+      ${body}
+    })`)
+    const [error] = compile("Probe.purs", join(cwd, "stub.mjs"))
+    assert.equal(error.errorCode, "NpmImportError")
+    assert.equal(error.position.startLine, 5)
+    assert.match(error.message, problem)
+  }
+})
+
+test("PureScript rechecks the body when callback parameters have different contextual types", t => {
+  const ws = workspace(t)
+  statefulPackage(ws)
+  ws.write("Mixed.purs", `module Mixed where
+import Effect (Effect)
+import Prelude (bind)
+import npm "stateful" as Lib
+
+bad :: Effect String
+bad = do
+  counter <- Lib.create(1)
+  counter.transform(\\text count -> if true then text else count)
+`)
+  const [error] = ws.compile("Mixed.purs")
+  assert.equal(error.errorCode, "TypesDoNotUnify")
+  assert.match(error.message, /Number/)
+  assert.match(error.message, /String/)
+  assert.equal(error.position.startLine, 9)
+  assert.doesNotMatch(error.message, /\$npmCall/)
 })

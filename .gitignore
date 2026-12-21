@@ -16,6 +16,7 @@ cabal.project.local*
 .test_modules/
 bower_components/
 node_modules
+/npm-interop/native-test-*/
 tmp/
 .stack-work/
 output

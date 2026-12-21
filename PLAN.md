@@ -17,9 +17,9 @@ makeId = nanoid 10
 
 ## Current status and how to run it
 
-**Milestones 1 through 3 pass locally.** The latest run passed 1,348 Haskell examples, 37 TypeScript and worker tests, and 26 native integration tests. Milestone 4 covers callbacks and incremental builds.
+**Milestones 1 through 4 pass locally.** The latest run passed 1,348 Haskell examples, 64 TypeScript and runtime tests, and 34 native integration tests. Milestone 5 covers editor and build tool integration.
 
-The compiler supports [checked imports](npm-interop/native/Example.purs), [direct calls](npm-interop/native/Direct.purs) and [methods on opaque results](npm-interop/native/Schema.purs). A direct call asks TypeScript to infer its result from the arguments. It needs no companion JS file or PureScript foreign signature.
+The compiler supports [checked imports](npm-interop/native/Example.purs), [direct calls](npm-interop/native/Direct.purs), [methods on opaque results](npm-interop/native/Schema.purs) and [callbacks](npm-interop/native/Callbacks.purs). A direct call asks TypeScript to infer its result from the arguments. It needs no companion JS file or PureScript foreign signature.
 
 ```purescript
 module Direct where
@@ -82,9 +82,10 @@ To run the direct call and Zod examples with this checkout, first run the native
 
 ```sh
 cd npm-interop
-stack exec -- purs compile native/Direct.purs native/Schema.purs support/JS/Npm.purs 'demo/.spago/p/*/src/**/*.purs' --npm-worker "$PWD/worker.ts"
+stack exec -- purs compile native/Direct.purs native/Schema.purs native/Callbacks.purs support/JS/Npm.purs 'demo/.spago/p/*/src/**/*.purs' --npm-worker "$PWD/worker.ts"
 node --input-type=module -e 'import { render } from "./output/Direct/index.js"; console.log(render("# Hello")())'
 node --input-type=module -e 'import { validate } from "./output/Schema/index.js"; console.log(validate({ name: "Ada" })())'
+node --input-type=module -e 'import { echo } from "./output/Callbacks/index.js"; console.log(echo("Ada")())'
 cd ..
 ```
 
@@ -117,7 +118,7 @@ The older [stock compiler demo](npm-interop/demo.ts) still works with `npm --pre
 4. [x] [Check the module again](src/Language/PureScript/Make.hs) using concrete signatures that wrap each inferred result in `Effect`. Emit only the final types. Modules without direct calls use the usual single type check. Modules without npm usage never start the worker.
 5. [x] Test the overloads above, omitted options, excess fields, wrong arity, missing input types, inferred exports across modules, mixed FFI and declaration upgrades.
 
-**Limits.** Inputs include primitives and closed records. Adapters rebuild records from known fields, so excess-property checking also applies to record variables. The [support module](npm-interop/support/JS/Npm.purs) supplies opaque promise and union types without a promise runner or union decoder. Annotate unconstrained PureScript inputs, for example `(input :: String)`. The compiler rechecks npm-dependent modules on every build to pick up declaration changes. The IDE import editor manages ordinary imports up to the first npm import. Keep npm imports last if you use that editor.
+**Limits.** Inputs include primitives and closed records. Adapters rebuild records from known fields, so excess-property checking also applies to record variables. The [support module](npm-interop/support/JS/Npm.purs) supplies opaque promise and union types. Milestone 4 adds a promise observer. Unions still require an explicit decoder. Annotate unconstrained PureScript inputs, for example `(input :: String)`. The compiler rechecks npm-dependent modules on every build to pick up declaration changes. The IDE import editor manages ordinary imports up to the first npm import. Keep npm imports last if you use that editor.
 
 ## Third milestone — keep complex types in TypeScript
 
@@ -129,13 +130,27 @@ The older [stock compiler demo](npm-interop/demo.ts) still works with `npm --pre
 
 **Current scope.** The compiler follows a direct call, an inline record field or a simple variable bound from a call by `<-`. It does not infer arbitrary reference flow through aliases, higher-order functions or module boundaries. Write `schema <- Zod.object(...)` followed by `schema.parse(input)`. Methods use a named receiver. Opaque identities are specific to their originating call site. Optional, open, nullish and untyped fields cannot be exposed as ordinary record fields. Opaque objects nested inside returned data also need an explicit representation before they can be exposed.
 
-## Next milestones
+## Fourth milestone — callbacks and larger projects
 
-### 4. Support callbacks and larger projects
+1. [x] **Check callback inputs.** [PureScript](src/Language/PureScript/Make/Npm.hs) sends the callback's arity, known inputs, return type and effect information. For an unannotated identity function it sends the relationship between the input and result. [TypeScript](npm-interop/checker.ts) checks an arrow at the call site, using the package declaration to infer its parameters. The compiler checks the original body again with that signature.
+2. [x] **Adapt callbacks.** The adapter applies the curried function to each argument and runs the final effect once per invocation. A nullary JavaScript callback takes `Unit` on the PureScript side. Direct calls returning `void` or `Promise<void>` discard the JavaScript value, giving `Effect Unit` or `Effect (Promise Unit)`.
+3. [x] **Handle exceptions and cancellation.** Include [JS.Npm.Async](npm-interop/support/JS/Npm/Async.purs) and its JS companion alongside `JS.Npm`. Use `attempt action { onSuccess, onThrow }` to catch a synchronous exception from an effect. Use `observe action { onSuccess, onThrow, onReject, onCancel }` for an `Effect (Promise a)`. Running the observer starts the action and returns an idempotent cancel effect. The first handler to run wins. A late rejection is consumed. Cancellation stops delivery of the result. To abort underlying work, call the package's cleanup function in `onCancel`.
+4. [x] **Share checker state.** One [lazy session](src/Language/PureScript/Make/NpmSession.hs) per `purs compile` serves all npm modules over newline-delimited JSON. Requests are serialized and each has a two-minute deadline. A failed worker is discarded. Non-npm builds never launch Node. The [project](npm-interop/project.ts) reuses parsed declarations and module resolutions within that process, checking contents, manifests, lookup paths and symlinks. Its bounded caches include the compiler options and TypeScript version. Each new compiler invocation rechecks npm-dependent modules.
+5. [x] **Verify package identity.** Resolve from each emitted module's directory. Compare the installed package roots for TypeScript and Node ESM after following symlinks. Reject a missing runtime file, a different copy of a package and declarations from a separate `@types` installation. These checks cannot validate the truth of a package's declarations or changes made after compilation.
 
-Check contextual callback arguments, adapt effectful callbacks, and distinguish synchronous exceptions, promise rejection and cancellation. Share a persistent TypeScript project between batches. Track package resolution, declaration dependencies, compiler options and TS version for cache invalidation. Verify that the package resolved from emitted JS matches the one checked, including workspaces with multiple versions.
+The [callback example](npm-interop/native/Callbacks.purs) uses Zod. The schema determines that `text` is a `String`. The transformation runs when `parse` runs.
 
-### 5. Integrate the editor and build tools
+```purescript
+echo :: String -> Effect String
+echo input = do
+  schema <- Zod.string()
+  same <- schema.transform(\text -> text)
+  same.parse(input)
+```
+
+**Scope.** Pass callbacks directly to a named import or method. Inputs can be `String`, `Number` or `Boolean`. Results can be primitive values or effects returning a primitive or `Unit`. Use a concrete signature when the initial PureScript inference cannot determine the result or relate it to a parameter. Optional and rest inputs, callbacks in records and callback types without a single callable signature are outside this milestone.
+
+## Fifth milestone — integrate the editor and build tools
 
 Use the same resolver for `purs ide`, completion, documentation, go-to-definition and diagnostics. Index available exports without generating bindings for every symbol. Measure cold builds, incremental edits, worker memory and successful calls on representative projects before adding Spago configuration.
 

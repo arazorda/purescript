@@ -4,6 +4,7 @@ module Language.PureScript.Make.Actions
   , ProgressMessage(..)
   , renderProgressMessage
   , buildMakeActions
+  , buildMakeActionsWithNpm
   , checkForeignDecls
   , cacheDbFile
   , readCacheDb'
@@ -48,8 +49,8 @@ import Language.PureScript.Errors (MultipleErrors, SimpleErrorMessage(..), error
 import Language.PureScript.Externs (ExternsFile, externsFileName)
 import Language.PureScript.Make.Monad (Make, copyFile, getTimestamp, getTimestampMaybe, hashFile, makeIO, readExternsFile, readJSONFile, readTextFile, writeCborFile, writeJSONFile, writeTextFile)
 import Language.PureScript.Make.Npm (compileNpmImports, resolveNpmCalls)
-import Language.PureScript.Make.NpmCalls (Adapters(..), CallQuery)
-import Language.PureScript.Types (SourceType)
+import Language.PureScript.Make.NpmCalls (Adapters(..), CallQuery, CallResult)
+import Language.PureScript.Make.NpmSession (NpmSession)
 import Language.PureScript.Make.Cache (CacheDb, ContentHash, normaliseForCache)
 import Language.PureScript.Names (Ident(..), ModuleName, runModuleName)
 import Language.PureScript.Options (CodegenTarget(..), Options(..))
@@ -117,7 +118,7 @@ data MakeActions m = MakeActions
   -- path for the file.
   , codegen :: CF.Module CF.Ann -> Docs.Module -> ExternsFile -> SupplyT m ()
   -- ^ Run the code generator for the module and write any required output files.
-  , inferNpmCalls :: ModuleName -> [Declaration] -> [CallQuery] -> m ([SourceType], T.Text)
+  , inferNpmCalls :: ModuleName -> [Declaration] -> [CallQuery] -> m ([CallResult], T.Text)
   -- ^ Check direct calls in the package context of the emitted module.
   , ffiCodegen :: Adapters -> [Declaration] -> CF.Module CF.Ann -> m ()
   -- ^ Check ffi and print it in the output directory.
@@ -178,7 +179,17 @@ buildMakeActions
   -> Bool
   -- ^ Generate a prefix comment?
   -> MakeActions Make
-buildMakeActions outputDir filePathMap foreigns usePrefix =
+buildMakeActions = buildMakeActionsWithNpm Nothing
+
+-- | Share a lazy npm worker across all the modules in this build.
+buildMakeActionsWithNpm
+  :: Maybe NpmSession
+  -> FilePath
+  -> M.Map ModuleName (Either RebuildPolicy FilePath)
+  -> M.Map ModuleName FilePath
+  -> Bool
+  -> MakeActions Make
+buildMakeActionsWithNpm session outputDir filePathMap foreigns usePrefix =
     MakeActions getInputTimestampsAndHashes getOutputTimestamp readExterns codegen inferNpmCalls ffiCodegen progress readCacheDb writeCacheDb writePackageJson outputPrimDocs
   where
 
@@ -281,11 +292,11 @@ buildMakeActions outputDir filePathMap foreigns usePrefix =
     (throwError $ errorMessage' ss $ NpmImportError "Enable npm imports with --npm-worker PATH.")
     pure
 
-  inferNpmCalls :: ModuleName -> [Declaration] -> [CallQuery] -> Make ([SourceType], T.Text)
+  inferNpmCalls :: ModuleName -> [Declaration] -> [CallQuery] -> Make ([CallResult], T.Text)
   inferNpmCalls _ _ [] = pure ([], T.empty)
   inferNpmCalls mn decls queries@((ss, _, _, _) : _) = do
     worker <- requireWorker ss
-    resolveNpmCalls worker (outputFilename mn "") mn decls queries
+    resolveNpmCalls session worker (outputFilename mn "") mn decls queries
 
   ffiCodegen :: Adapters -> [Declaration] -> CF.Module CF.Ann -> Make ()
   ffiCodegen (Adapters directNames directJS) decls m = do
@@ -299,7 +310,7 @@ buildMakeActions outputDir filePathMap foreigns usePrefix =
         generated <- case imports of
           (ss, _) : _ | S.null directNames -> do
             worker <- requireWorker ss
-            compileNpmImports worker (outputFilename mn "") decls
+            compileNpmImports session worker (outputFilename mn "") decls
           _ -> pure directJS
         let handwritten = filter (`S.notMember` allNpm) (CF.moduleForeign m)
             original = m { CF.moduleForeign = handwritten }

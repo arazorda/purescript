@@ -4,6 +4,7 @@
 module Language.PureScript.Make.NpmCalls
   ( Call
   , CallQuery
+  , CallResult
   , Adapters(..)
   , lowerCalls
   , linkCalls
@@ -47,6 +48,10 @@ data Call = Call
   }
 
 type CallQuery = (SourceSpan, Text, Ident, [Expr])
+
+-- The return type and contextual callback signatures keyed by argument
+-- position in the PureScript application (including any method receiver).
+type CallResult = (SourceType, M.Map Int SourceType)
 
 data Adapters = Adapters (S.Set Ident) Text
 
@@ -224,12 +229,13 @@ restoreCallNames calls = onErrorMessages $ \(ErrorMessage hints err) ->
 specializeCalls
   :: MonadError MultipleErrors m
   => Environment
-  -> ([Declaration] -> [CallQuery] -> m ([SourceType], Text))
+  -> ([Declaration] -> [CallQuery] -> m ([CallResult], Text))
   -> [Call] -> Bindings -> Module -> Module -> m (Module, Adapters, UsedImports)
 specializeCalls env resolve calls bound (Module ss comments mn decls exps) checked = do
   let found = argumentsByName calls (getModuleDeclarations checked)
   queries <- traverse (query found) calls
-  (results, js) <- resolve (getModuleDeclarations checked) queries
+  (resolved, js) <- resolve (getModuleDeclarations checked) queries
+  let results = map fst resolved
   unless (length results == length calls) $
     throwError $ errorMessage' ss $ NpmImportError "Wrong number of results from the npm checker."
   let indexed = zip [0 :: Int ..] results
@@ -240,7 +246,7 @@ specializeCalls env resolve calls bound (Module ss comments mn decls exps) check
       opaque = [ ExternDataDeclaration (c.site, []) name kindType
                | (c, TypeConstructor _ (Qualified (ByModuleName origin) name)) <- zip calls results
                , origin == mn ]
-  signatures <- sequence (zipWith3 (signature markers) calls queries results)
+  signatures <- sequence (zipWith3 (signature markers) calls queries resolved)
   let types = M.fromList signatures
       -- Generated signatures bypass name resolution. Account for the support
       -- types they introduce so the linter won't suggest removing their imports.
@@ -286,8 +292,11 @@ specializeCalls env resolve calls bound (Module ss comments mn decls exps) check
 
   actionType = srcTypeApp (srcTypeConstructor (Qualified (ByModuleName (ModuleName "Effect")) (ProperName "Effect")))
 
-  signature markers c (_, _, _, args) result = do
-    argTypes <- traverse (argumentType markers c.site Nothing) args
+  signature markers c (_, _, _, args) (result, callbacks) = do
+    let specialize (i, arg) = case M.lookup i callbacks of
+          Just ty -> pure ty
+          Nothing -> argumentType markers c.site Nothing arg
+    argTypes <- traverse specialize (zip [0 ..] args)
     let action = actionType result
     forM_ (everythingOnTypes S.union supportType action) $ \(origin, name) ->
       unless (M.member (Qualified (ByModuleName origin) name) (Env.types env)) $
