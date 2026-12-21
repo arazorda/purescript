@@ -22,6 +22,14 @@
 // manifests and real paths for the life of a thread, so each comparison
 // resolves in a fresh worker thread with import.meta.resolve, which resolves
 // without executing package code.
+//
+// `capture` records what a checked program depended on as a serializable
+// `ProjectSnapshot`: every file system answer of its batch, with file contents
+// and directory listings as hashes, and the runtime file of each verified
+// import. `isCurrent` replays those answers against the disk, under the same
+// virtual root, and resolves the imports with Node.js again, without
+// building a program.
+import { createHash } from "node:crypto"
 import fs from "node:fs"
 import path from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
@@ -158,10 +166,20 @@ const realpath = (file: string): string => {
   }
 }
 
+type ProbeKind = Probe["kind"]
+
+interface Answer {
+  kind: ProbeKind
+  path: string
+  value: boolean | string | undefined
+}
+
 // The file system as one batch sees it: each answer read once, with the
-// virtual root file and its directories laid over the disk.
+// virtual root file and its directories laid over the disk. Answers for the
+// virtual root are never recorded, so a batch's answers are exactly what it
+// read from the disk.
 class Snapshot {
-  readonly #answers = new Map<string, boolean | string | undefined>()
+  readonly #answers = new Map<string, Answer>()
   readonly #canonical: (file: string) => string
   readonly #file: string
   readonly #text: string
@@ -182,12 +200,18 @@ class Snapshot {
     return this.#canonical(file) === this.#file
   }
 
-  #answer<T extends boolean | string | undefined>(kind: string, file: string, compute: () => T): T {
+  #answer<T extends boolean | string | undefined>(kind: ProbeKind, file: string, compute: () => T): T {
     const key = `${kind}\0${this.#canonical(file)}`
-    if (this.#answers.has(key)) return this.#answers.get(key) as T
+    const known = this.#answers.get(key)
+    if (known) return known.value as T
     const value = compute()
-    this.#answers.set(key, value)
+    this.#answers.set(key, { kind, path: file, value })
     return value
+  }
+
+  /** Every answer read from the disk, in the order first asked. */
+  answers(): IterableIterator<Answer> {
+    return this.#answers.values()
   }
 
   fileExists(file: string): boolean {
@@ -212,7 +236,7 @@ class Snapshot {
   }
 
   // Answer a recorded probe as this batch would.
-  replay(probe: Probe): boolean | string | undefined {
+  replay(probe: Pick<Probe, "kind" | "path">): boolean | string | undefined {
     switch (probe.kind) {
       case "file": return this.fileExists(probe.path)
       case "directory": return this.directoryExists(probe.path)
@@ -375,11 +399,107 @@ function isSpecifier(node: ts.Statement): node is (ts.ImportDeclaration | ts.Exp
 
 const resolutionKey = (specifier: string, mode: ts.ResolutionMode): string => `${mode ?? ""}\0${specifier}`
 
+/** An import Node.js resolved to the package TypeScript checked. */
+interface VerifiedImport {
+  specifier: string
+  /** The real path of the declarations TypeScript checked. */
+  types: string
+  /** The real path of the JavaScript Node.js loads. */
+  file: string
+  /** The physical package root shared by declarations and JavaScript. */
+  root: string
+}
+
+// What one program depended on, for resolutionErrors and capture.
+interface ProgramState {
+  root: string
+  snapshot: Snapshot
+  rootResolutions: ReadonlyMap<string, ts.ResolvedModuleFull | undefined>
+  // Set by resolutionErrors: the imports it checked and those that passed.
+  verification?: { checked: number, passed: VerifiedImport[] }
+}
+
+const snapshotFormat = "npm-project-snapshot/1"
+const probeKinds: readonly ProbeKind[] = ["file", "directory", "read", "realpath", "directories"]
+
+/**
+ * What a checked program depended on, as plain JSON: every file system
+ * answer of its batch, including transitive declarations, libraries,
+ * manifests, missing files and directories, directory listings and real
+ * paths, with contents and listings as hashes, and each import Node.js
+ * verified. Treat it as opaque, apart from storing it as JSON.
+ */
+export interface ProjectSnapshot {
+  readonly format: typeof snapshotFormat
+  /** The virtual root file the program was created for. */
+  readonly root: string
+  readonly caseSensitive: boolean
+  /** [kind, path, answer]: a boolean, a real path, or a hash (null when unreadable). */
+  readonly probes: readonly (readonly [ProbeKind, string, boolean | string | null])[]
+  readonly runtime: readonly VerifiedImport[]
+}
+
+const hash = (text: string): string => createHash("sha256").update(text).digest("base64url").slice(0, 22)
+
+// The recorded form of an answer: contents and listings as hashes.
+function recordedAnswer(kind: ProbeKind, value: boolean | string | undefined): boolean | string | null {
+  if (value === undefined) return null
+  if (typeof value === "string" && kind !== "realpath") return hash(value)
+  return value
+}
+
+const isString = (value: unknown): value is string => typeof value === "string"
+const isPath = (value: unknown): value is string => isString(value) && path.isAbsolute(value)
+
+// The snapshot in `value`, if it has the expected shape.
+function parseSnapshot(value: unknown): ProjectSnapshot | undefined {
+  if (value === null || typeof value !== "object") return undefined
+  const { format, root, caseSensitive, probes, runtime } = value as Record<string, unknown>
+  if (format !== snapshotFormat || !isPath(root) || typeof caseSensitive !== "boolean") return undefined
+  if (!Array.isArray(probes) || !probes.every(probe =>
+    Array.isArray(probe) && probe.length === 3 && probeKinds.includes(probe[0]) && isPath(probe[1])
+    && (probe[0] === "file" || probe[0] === "directory" ? typeof probe[2] === "boolean"
+      : probe[0] === "realpath" ? isString(probe[2])
+      : isString(probe[2]) || probe[2] === null))) return undefined
+  if (!Array.isArray(runtime) || !runtime.every(entry =>
+    entry !== null && typeof entry === "object" && isString(entry.specifier)
+    && isPath(entry.types) && isPath(entry.file) && isPath(entry.root))) return undefined
+  return value as ProjectSnapshot
+}
+
+// Whether Node.js, resolving from `from`, loads JavaScript of the same
+// physical package as the declarations TypeScript checked.
+function verifyImport(specifier: string, typesFile: string, result: RuntimeResolution, from: string): VerifiedImport | ResolutionError {
+  const types = realpath(typesFile)
+  const fail = (problem: string): ResolutionError => ({
+    specifier,
+    message: `Cannot import '${specifier}': TypeScript checks it against ${types}, but ${problem}`,
+  })
+  if ("error" in result) return fail(`Node.js cannot resolve it from ${from}: ${result.error}`)
+  if (!result.url.startsWith("file:")) return fail(`Node.js loads ${result.url} instead`)
+  const runtimeFile = fileURLToPath(result.url)
+  if (!/\.[cm]?js$/.test(runtimeFile)) return fail(`Node.js loads ${runtimeFile}, which is not JavaScript`)
+  if (!fs.statSync(runtimeFile, { throwIfNoEntry: false })?.isFile()) {
+    return fail(`its JavaScript ${runtimeFile} is missing`)
+  }
+  const file = realpath(runtimeFile)
+  const typesRoot = packageRoot(types)
+  const runtimeRoot = packageRoot(file)
+  if (!typesRoot && !runtimeRoot) return fail("the runtime and declaration package roots are unknown")
+  // Only the same physical package is verified: another copy, even of the
+  // same name and version, or a separate @types package may differ.
+  if (typesRoot && runtimeRoot) {
+    if (typesRoot.dir === runtimeRoot.dir) return { specifier, types, file, root: runtimeRoot.dir }
+    return fail(`Node.js loads ${describeRoot(runtimeRoot)} instead of ${describeRoot(typesRoot)} from ${from}`)
+  }
+  return fail(`Node.js loads ${runtimeFile} from ${from}, outside that package`)
+}
+
 export class NpmProject {
   readonly #sourceFiles: Lru<CachedSourceFile>
   readonly #resolutions: Lru<CachedResolution>
-  // The root file's resolutions of each program, for resolutionErrors.
-  readonly #rootResolutions = new WeakMap<ts.Program, ReadonlyMap<string, ts.ResolvedModuleFull | undefined>>()
+  // The batch of each program created here.
+  readonly #programs = new WeakMap<ts.Program, ProgramState>()
   readonly #canonical = ts.sys.useCaseSensitiveFileNames
     ? (file: string) => file
     : (file: string) => file.toLowerCase()
@@ -493,7 +613,7 @@ export class NpmProject {
     }
 
     const program = ts.createProgram({ rootNames: [root], options, host })
-    this.#rootResolutions.set(program, rootResolutions)
+    this.#programs.set(program, { root, snapshot, rootResolutions })
     return program
   }
 
@@ -504,7 +624,9 @@ export class NpmProject {
    * its own diagnostics.
    */
   resolutionErrors(program: ts.Program, source: ts.SourceFile): ResolutionError[] {
-    const resolutions = this.#rootResolutions.get(program)
+    const state = this.#programs.get(program)
+    if (state) delete state.verification
+    const resolutions = state?.rootResolutions
     const checked = new Map<string, ts.ResolvedModuleFull>()
     for (const statement of source.statements) {
       if (!isSpecifier(statement)) continue
@@ -517,6 +639,10 @@ export class NpmProject {
         : ts.resolveModuleName(specifier, source.fileName, program.getCompilerOptions(), ts.sys, undefined, undefined, mode).resolvedModule
       if (resolved) checked.set(specifier, resolved)
     }
+    const passed: VerifiedImport[] = []
+    if (state && this.#canonical(path.resolve(source.fileName)) === this.#canonical(state.root)) {
+      state.verification = { checked: checked.size, passed }
+    }
     if (!checked.size) return []
     const specifiers = [...checked.keys()]
     const from = path.dirname(source.fileName)
@@ -524,31 +650,60 @@ export class NpmProject {
     const runtime = resolveAtRuntime(pathToFileURL(source.fileName).href, specifiers)
     const errors: ResolutionError[] = []
     specifiers.forEach((specifier, i) => {
-      const resolved = checked.get(specifier)!
-      const result = runtime[i]!
-      const types = realpath(resolved.resolvedFileName)
-      const fail = (problem: string) => errors.push({
-        specifier,
-        message: `Cannot import '${specifier}': TypeScript checks it against ${types}, but ${problem}`,
-      })
-      if ("error" in result) return fail(`Node.js cannot resolve it from ${from}: ${result.error}`)
-      if (!result.url.startsWith("file:")) return fail(`Node.js loads ${result.url} instead`)
-      const runtimeFile = fileURLToPath(result.url)
-      if (!/\.[cm]?js$/.test(runtimeFile)) return fail(`Node.js loads ${runtimeFile}, which is not JavaScript`)
-      if (!fs.statSync(runtimeFile, { throwIfNoEntry: false })?.isFile()) {
-        return fail(`its JavaScript ${runtimeFile} is missing`)
-      }
-      const typesRoot = packageRoot(types)
-      const runtimeRoot = packageRoot(realpath(runtimeFile))
-      if (!typesRoot && !runtimeRoot) return fail("the runtime and declaration package roots are unknown")
-      // Only the same physical package is verified: another copy, even of the
-      // same name and version, or a separate @types package may differ.
-      if (typesRoot && runtimeRoot) {
-        if (typesRoot.dir === runtimeRoot.dir) return
-        return fail(`Node.js loads ${describeRoot(runtimeRoot)} instead of ${describeRoot(typesRoot)} from ${from}`)
-      }
-      return fail(`Node.js loads ${runtimeFile} from ${from}, outside that package`)
+      const verified = verifyImport(specifier, checked.get(specifier)!.resolvedFileName, runtime[i]!, from)
+      if ("message" in verified) errors.push(verified)
+      else passed.push(verified)
     })
     return errors
+  }
+
+  /**
+   * What `program` depended on, once `resolutionErrors` found no errors for
+   * its root module. Undefined for a program created elsewhere or whose
+   * imports Node.js did not all verify.
+   */
+  capture(program: ts.Program): ProjectSnapshot | undefined {
+    const state = this.#programs.get(program)
+    const verification = state?.verification
+    if (!state || !verification || verification.passed.length !== verification.checked) return undefined
+    const probes = [...state.snapshot.answers()].map(({ kind, path: file, value }) =>
+      [kind, file, recordedAnswer(kind, value)] as const)
+    return {
+      format: snapshotFormat,
+      root: state.root,
+      caseSensitive: ts.sys.useCaseSensitiveFileNames,
+      probes,
+      runtime: verification.passed.map(entry => ({ ...entry })),
+    }
+  }
+
+  /**
+   * Whether a captured snapshot still describes the disk: every recorded
+   * answer is unchanged and Node.js, in a fresh thread, still loads the same
+   * runtime file of the same package for every import. Anything malformed or
+   * failing is not current.
+   */
+  isCurrent(snapshot: unknown): boolean {
+    try {
+      const parsed = parseSnapshot(snapshot)
+      if (!parsed || parsed.caseSensitive !== ts.sys.useCaseSensitiveFileNames) return false
+      // The same virtual root, so its directories exist as they did.
+      const disk = new Snapshot(parsed.root, "", this.#canonical)
+      for (const [kind, file, recorded] of parsed.probes) {
+        if (disk.isVirtual(file)) return false
+        if (recordedAnswer(kind, disk.replay({ kind, path: file })) !== recorded) return false
+      }
+      if (!parsed.runtime.length) return true
+      this.#counters.runtimeResolutions += parsed.runtime.length
+      const from = path.dirname(parsed.root)
+      const results = resolveAtRuntime(pathToFileURL(parsed.root).href, parsed.runtime.map(entry => entry.specifier))
+      return parsed.runtime.every((entry, i) => {
+        const verified = verifyImport(entry.specifier, entry.types, results[i]!, from)
+        return !("message" in verified)
+          && verified.types === entry.types && verified.file === entry.file && verified.root === entry.root
+      })
+    } catch {
+      return false
+    }
   }
 }
