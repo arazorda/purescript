@@ -6,8 +6,9 @@
     "node": ">=22.18"
   },
   "scripts": {
-    "test": "tsc --noEmit && node --experimental-import-meta-resolve --test async.test.mjs project.test.ts callback.test.ts checker.test.ts worker.test.ts calls.test.ts references.test.ts",
-    "test:native": "node --test native.test.mjs",
+    "test": "tsc --noEmit && node --experimental-import-meta-resolve --test async.test.mjs project.test.ts symbols.test.ts callback.test.ts checker.test.ts worker.test.ts calls.test.ts references.test.ts",
+    "test:native": "node --test native.test.mjs ide.test.mjs",
+    "bench": "node benchmark.mjs",
     "demo": "node demo.ts"
   },
   "dependencies": {
