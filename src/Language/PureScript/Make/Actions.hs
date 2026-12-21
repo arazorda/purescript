@@ -5,6 +5,7 @@ module Language.PureScript.Make.Actions
   , renderProgressMessage
   , buildMakeActions
   , buildMakeActionsWithNpm
+  , buildMakeActionsForBuffer
   , checkForeignDecls
   , cacheDbFile
   , readCacheDb'
@@ -189,9 +190,39 @@ buildMakeActionsWithNpm
   -> M.Map ModuleName FilePath
   -> Bool
   -> MakeActions Make
-buildMakeActionsWithNpm session outputDir filePathMap foreigns usePrefix =
-    MakeActions getInputTimestampsAndHashes getOutputTimestamp readExterns codegen inferNpmCalls ffiCodegen progress readCacheDb writeCacheDb writePackageJson outputPrimDocs
+buildMakeActionsWithNpm = buildActions EmitFiles
+
+-- | Check an editor buffer using the same foreign imports and npm resolution
+-- as a saved module. Neither the JS adapters nor compiler output may be written.
+buildMakeActionsForBuffer
+  :: Maybe NpmSession
+  -> FilePath
+  -> M.Map ModuleName (Either RebuildPolicy FilePath)
+  -> M.Map ModuleName FilePath
+  -> MakeActions Make
+buildMakeActionsForBuffer session dir files foreigns =
+  buildActions CheckBuffer session dir files foreigns False
+
+data BuildMode = EmitFiles | CheckBuffer
+
+buildActions
+  :: BuildMode
+  -> Maybe NpmSession
+  -> FilePath
+  -> M.Map ModuleName (Either RebuildPolicy FilePath)
+  -> M.Map ModuleName FilePath
+  -> Bool
+  -> MakeActions Make
+buildActions mode session outputDir filePathMap foreigns usePrefix =
+    MakeActions getInputTimestampsAndHashes getOutputTimestamp readExterns emit inferNpmCalls ffiCodegen progress readCacheDb writeCacheDb writePackageJson outputPrimDocs
   where
+  emit = case mode of
+    CheckBuffer -> \_ _ _ -> pure ()
+    EmitFiles -> codegen
+
+  destination path = case mode of
+    CheckBuffer -> Nothing
+    EmitFiles -> Just path
 
   getInputTimestampsAndHashes
     :: ModuleName
@@ -305,7 +336,7 @@ buildMakeActionsWithNpm session outputDir filePathMap foreigns usePrefix =
         mn = CF.moduleName m
         allNpm = directNames <> S.fromList (map snd imports)
     if S.null allNpm
-      then ffiCodegen' foreigns targets (Just outputFilename) m
+      then ffiCodegen' foreigns targets (destination outputFilename) m
       else do
         generated <- case imports of
           (ss, _) : _ | S.null directNames -> do
@@ -315,10 +346,11 @@ buildMakeActionsWithNpm session outputDir filePathMap foreigns usePrefix =
         let handwritten = filter (`S.notMember` allNpm) (CF.moduleForeign m)
             original = m { CF.moduleForeign = handwritten }
         -- Each source retains a private ESM scope for its imports.
-        ffiCodegen' foreigns targets (Just (\n _ -> outputFilename n "foreign.original.js")) original
-        when (S.member JS targets) $ do
-          let reexport = if null handwritten then "" else "export * from \"./foreign.original.js\";\n"
-          writeTextFile (outputFilename mn "foreign.js") (TE.encodeUtf8 (reexport <> generated))
+        ffiCodegen' foreigns targets (destination (\n _ -> outputFilename n "foreign.original.js")) original
+        for_ (destination outputFilename) $ \makePath ->
+          when (S.member JS targets) $ do
+            let reexport = if null handwritten then "" else "export * from \"./foreign.original.js\";\n"
+            writeTextFile (makePath mn "foreign.js") (TE.encodeUtf8 (reexport <> generated))
 
   genSourceMap :: String -> String -> Int -> [SMap] -> Make ()
   genSourceMap dir mapFile extraLines mappings = do

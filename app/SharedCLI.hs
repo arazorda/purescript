@@ -22,3 +22,9 @@ excludeFiles = Opts.strOption $
   <> Opts.metavar "GLOB"
   <> Opts.help "A glob of .purs files to exclude from the input .purs files."
 
+
+npmWorker :: Opts.Parser (Maybe FilePath)
+npmWorker = Opts.optional $ Opts.strOption $
+     Opts.long "npm-worker"
+  <> Opts.metavar "PATH"
+  <> Opts.help "Enable experimental npm imports using this Node checker script"

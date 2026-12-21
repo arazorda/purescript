@@ -16,6 +16,7 @@ import Data.IORef (IORef)
 import Data.Time.Clock (UTCTime)
 import Data.Map.Lazy qualified as M
 import Language.PureScript qualified as P
+import Language.PureScript.Make.NpmSession (NpmSession)
 import Language.PureScript.Errors.JSON qualified as P
 import Language.PureScript.Ide.Filter.Declaration (DeclarationType(..))
 
@@ -171,6 +172,7 @@ data IdeEnvironment =
   { ideStateVar :: TVar IdeState
   , ideConfiguration :: IdeConfiguration
   , ideCacheDbTimestamp :: IORef (Maybe UTCTime)
+  , ideNpmWorker :: Maybe (FilePath, NpmSession)
   }
 
 type Ide m = (MonadIO m, MonadReader IdeEnvironment m)

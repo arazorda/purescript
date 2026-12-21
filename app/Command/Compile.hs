@@ -138,10 +138,7 @@ options =
     <$> verboseErrors
     <*> (not <$> comments)
     <*> (handleTargets <$> codegenTargets)
-    <*> Opts.optional (Opts.strOption $
-          Opts.long "npm-worker"
-          <> Opts.metavar "PATH"
-          <> Opts.help "Enable experimental npm imports using this Node checker script")
+    <*> SharedCLI.npmWorker
   where
     -- Ensure that the JS target is included if sourcemaps are
     handleTargets :: [P.CodegenTarget] -> S.Set P.CodegenTarget

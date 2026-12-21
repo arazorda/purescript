@@ -30,7 +30,7 @@ runIde' :: IdeConfiguration -> IdeState -> [Command] -> IO ([Either IdeError Suc
 runIde' conf s cs = do
   stateVar <- newTVarIO s
   ts <- newIORef Nothing
-  let env' = IdeEnvironment {ideStateVar = stateVar, ideConfiguration = conf, ideCacheDbTimestamp = ts}
+  let env' = IdeEnvironment {ideStateVar = stateVar, ideConfiguration = conf, ideCacheDbTimestamp = ts, ideNpmWorker = Nothing}
   r <- runNoLoggingT (runReaderT (traverse (runExceptT . handleCommand) cs) env')
   newState <- readTVarIO stateVar
   pure (r, newState)

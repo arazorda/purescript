@@ -34,6 +34,7 @@ import Language.PureScript.Ide.Filter (Filter)
 import Language.PureScript.Ide.Imports (parseImportsFromFile)
 import Language.PureScript.Ide.Imports.Actions (addImplicitImport, addImportForIdentifier, addQualifiedImport, answerRequest)
 import Language.PureScript.Ide.Matcher (Matcher)
+import Language.PureScript.Ide.Npm (findNpmCompletions)
 import Language.PureScript.Ide.Prim (idePrimDeclarations)
 import Language.PureScript.Ide.Rebuild (rebuildFileAsync, rebuildFileSync)
 import Language.PureScript.Ide.SourceFile (parseModulesFromFiles)
@@ -64,6 +65,10 @@ handleCommand c = case c of
     findType search filters currentModule
   Complete filters matcher currentModule complOptions ->
     findCompletions filters matcher currentModule complOptions
+  NpmType search currentModule query ->
+    findNpmCompletions currentModule query (Just search)
+  NpmComplete currentModule query ->
+    findNpmCompletions currentModule query Nothing
   List LoadedModules -> do
     logWarnN
       "Listing the loaded modules command is DEPRECATED, use the completion command and filter it to modules instead"

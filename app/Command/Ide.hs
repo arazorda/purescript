@@ -28,6 +28,7 @@ import Data.ByteString.Char8 qualified as BS8
 import Data.ByteString.Lazy.Char8 qualified as BSL8
 import GHC.IO.Exception (IOErrorType(..), IOException(..))
 import Language.PureScript.Ide (handleCommand)
+import Language.PureScript.Make.NpmSession (withNpmSession)
 import Language.PureScript.Ide.Command (Command(..), commandName)
 import Language.PureScript.Ide.Util (decodeT, displayTimeSpec, encodeT, logPerf, runLogger)
 import Language.PureScript.Ide.Error (IdeError(..))
@@ -65,6 +66,7 @@ data ServerOptions = ServerOptions
   , _serverOutputPath :: FilePath
   , _serverPort       :: Network.PortNumber
   , _serverLoglevel   :: IdeLogLevel
+  , _serverNpmWorker  :: Maybe FilePath
   -- TODO(Christoph) Deprecated
   , _serverEditorMode :: Bool
   , _serverPolling    :: Bool
@@ -113,7 +115,7 @@ command = Opts.helper <*> subcommands where
     Opts.option Opts.auto (Opts.long "port" `mappend` Opts.short 'p' `mappend` Opts.value (4242 :: Integer))
 
   server :: ServerOptions -> IO ()
-  server opts'@(ServerOptions dir globs globsFromFile globsExcluded outputPath port logLevel editorMode polling noWatch) = do
+  server opts'@(ServerOptions dir globs globsFromFile globsExcluded outputPath port logLevel worker editorMode polling noWatch) = withNpmSession $ \session -> do
     when (logLevel == LogDebug || logLevel == LogAll)
       (putText "Parsed Options:" *> print opts')
     maybe (pure ()) setCurrentDirectory dir
@@ -148,6 +150,7 @@ command = Opts.helper <*> subcommands where
         { ideStateVar = ideState
         , ideConfiguration = conf
         , ideCacheDbTimestamp = ts
+        , ideNpmWorker = fmap (\path -> (path, session)) worker
         }
     startServer port env
 
@@ -165,6 +168,7 @@ command = Opts.helper <*> subcommands where
            (Opts.long "log-level"
             `mappend` Opts.value ""
             `mappend` Opts.help "One of \"debug\", \"perf\", \"all\" or \"none\""))
+      <*> SharedCLI.npmWorker
       -- TODO(Christoph): Deprecated
       <*> Opts.switch (Opts.long "editor-mode")
       <*> Opts.switch (Opts.long "no-watch")

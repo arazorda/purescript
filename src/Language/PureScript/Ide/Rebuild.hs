@@ -16,7 +16,6 @@ import Data.Set qualified as S
 import Data.Time qualified as Time
 import Data.Text qualified as Text
 import Language.PureScript qualified as P
-import Language.PureScript.Make (ffiCodegen')
 import Language.PureScript.Make.Cache (CacheInfo(..), normaliseForCache)
 import Language.PureScript.CST qualified as CST
 
@@ -67,19 +66,24 @@ rebuildFile file actualFile codegenTargets runOpenBuild = do
   -- Externs files must be sorted ahead of time, so that they get applied
   -- in the right order (bottom up) to the 'Environment'.
   externs <- logPerf (labelTimespec "Sorting externs") (sortExterns m =<< getExternFiles)
-  outputDirectory <- confOutputPath . ideConfiguration <$> ask
+  env <- ask
+  let outputDirectory = confOutputPath (ideConfiguration env)
+      worker = ideNpmWorker env
+      options = P.defaultOptions { P.optionsCodegenTargets = codegenTargets, P.optionsNpmWorker = fst <$> worker }
   -- For rebuilding, we want to 'RebuildAlways', but for inferring foreign
   -- modules using their file paths, we need to specify the path in the 'Map'.
   let filePathMap = M.singleton moduleName (Left P.RebuildAlways)
   let pureRebuild = fp == ""
   let modulePath = if pureRebuild then fp' else file
   foreigns <- P.inferForeignModules (M.singleton moduleName (Right modulePath))
-  let makeEnv = P.buildMakeActions outputDirectory filePathMap foreigns False
-        & (if pureRebuild then enableForeignCheck foreigns codegenTargets . shushCodegen else identity)
-        & shushProgress
+  let session = snd <$> worker
+      makeEnv = shushProgress $
+        if pureRebuild
+          then P.buildMakeActionsForBuffer session outputDirectory filePathMap foreigns
+          else P.buildMakeActionsWithNpm session outputDirectory filePathMap foreigns False
   -- Rebuild the single module using the cached externs
   (result, warnings) <- logPerf (labelTimespec "Rebuilding Module") $
-    liftIO $ P.runMake (P.defaultOptions { P.optionsCodegenTargets = codegenTargets }) do
+    liftIO $ P.runMake options do
       newExterns <- P.rebuildModule makeEnv externs m
       unless pureRebuild
         $ updateCacheDb codegenTargets outputDirectory file actualFile moduleName
@@ -92,7 +96,11 @@ rebuildFile file actualFile codegenTargets runOpenBuild = do
       insertExterns newExterns
       void populateVolatileState
       _ <- updateCacheTimestamp
-      runOpenBuild (rebuildModuleOpen makeEnv externs m)
+      -- An unqualified export list is already open. Avoid checking a second
+      -- time, particularly when that would mean another TypeScript batch.
+      case m of
+        P.Module _ _ _ _ Nothing -> cacheRebuild newExterns
+        _ -> runOpenBuild (rebuildModuleOpen options makeEnv externs m)
       pure (RebuildSuccess (CST.toMultipleWarnings fp pwarnings <> warnings))
 
 -- | When adjusting the cache db file after a rebuild we always pick a
@@ -160,12 +168,13 @@ rebuildFileSync fp fp' ts = rebuildFile fp fp' ts syncRun
 -- inside the rebuild cache
 rebuildModuleOpen
   :: (Ide m, MonadLogger m)
-  => P.MakeActions P.Make
+  => P.Options
+  -> P.MakeActions P.Make
   -> [P.ExternsFile]
   -> P.Module
   -> m ()
-rebuildModuleOpen makeEnv externs m = void $ runExceptT do
-  (openResult, _) <- liftIO $ P.runMake P.defaultOptions $
+rebuildModuleOpen options makeEnv externs m = void $ runExceptT do
+  (openResult, _) <- liftIO $ P.runMake options $
     P.rebuildModule (shushProgress (shushCodegen makeEnv)) externs (openModuleExports m)
   case openResult of
     Left _ ->
@@ -185,16 +194,6 @@ shushCodegen :: Monad m => P.MakeActions m -> P.MakeActions m
 shushCodegen ma =
   ma { P.codegen = \_ _ _ -> pure ()
      , P.ffiCodegen = \_ _ _ -> pure ()
-     }
-
--- | Enables foreign module check without actual codegen.
-enableForeignCheck
-  :: M.Map P.ModuleName FilePath
-  -> S.Set P.CodegenTarget
-  -> P.MakeActions P.Make
-  -> P.MakeActions P.Make
-enableForeignCheck foreigns codegenTargets ma =
-  ma { P.ffiCodegen = \_ _ -> ffiCodegen' foreigns codegenTargets Nothing
      }
 
 -- | Returns a topologically sorted list of dependent ExternsFiles for the given

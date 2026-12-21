@@ -20,11 +20,13 @@ import Control.Monad.Fail (fail)
 import Data.Aeson (FromJSON(..), withObject, (.!=), (.:), (.:?))
 import Data.Map qualified as Map
 import Data.Set qualified as Set
+import Data.Text qualified as T
 import Language.PureScript qualified as P
 import Language.PureScript.Ide.CaseSplit (WildcardAnnotations, explicitAnnotations, noAnnotations)
-import Language.PureScript.Ide.Completion (CompletionOptions, defaultCompletionOptions)
+import Language.PureScript.Ide.Completion (CompletionOptions(..), defaultCompletionOptions)
 import Language.PureScript.Ide.Filter (Filter)
 import Language.PureScript.Ide.Matcher (Matcher)
+import Language.PureScript.Ide.Npm (NpmQuery(..), limitNpmQuery, parseNpmCurrentModule, parseNpmQuery)
 import Language.PureScript.Ide.Types (IdeDeclarationAnn, IdeNamespace)
 
 data Command
@@ -40,6 +42,17 @@ data Command
       , completeMatcher       :: Matcher IdeDeclarationAnn
       , completeCurrentModule :: Maybe P.ModuleName
       , completeOptions       :: CompletionOptions
+      }
+      -- | @type@ with @params.npm@: the exact npm export named by the search
+    | NpmType
+      { npmTypeSearch        :: Text
+      , npmTypeCurrentModule :: P.ModuleName
+      , npmTypeQuery         :: NpmQuery
+      }
+      -- | @complete@ with @params.npm@: npm exports by prefix
+    | NpmComplete
+      { npmCompleteCurrentModule :: P.ModuleName
+      , npmCompleteQuery         :: NpmQuery
       }
     | CaseSplit
       { caseSplitLine        :: Text
@@ -72,6 +85,8 @@ commandName c = case c of
   LoadSync{} -> "LoadSync"
   Type{} -> "Type"
   Complete{} -> "Complete"
+  NpmType{} -> "NpmType"
+  NpmComplete{} -> "NpmComplete"
   CaseSplit{} -> "CaseSplit"
   AddClause{} -> "AddClause"
   FindUsages{} -> "FindUsages"
@@ -133,17 +148,35 @@ instance FromJSON Command where
             Load <$> (map P.moduleNameFromString <$> params .:? "modules" .!= [])
       "type" -> do
         params <- o .: "params"
-        Type
-          <$> params .: "search"
-          <*> params .:? "filters" .!= []
-          <*> (fmap P.moduleNameFromString <$> params .:? "currentModule")
+        npm <- params .:? "npm"
+        case npm of
+          Just value -> do
+            query <- parseNpmQuery value
+            when (isJust (npmQueryPrefix query)) $
+              fail "npm.prefix applies to complete. The type command looks up its search exactly."
+            search <- params .: "search"
+            when (T.null search) $ fail "The type command requires a non-empty search."
+            NpmType search <$> parseNpmCurrentModule params <*> pure query
+          Nothing ->
+            Type
+              <$> params .: "search"
+              <*> params .:? "filters" .!= []
+              <*> (fmap P.moduleNameFromString <$> params .:? "currentModule")
       "complete" -> do
         params <- o .: "params"
-        Complete
-          <$> params .:? "filters" .!= []
-          <*> params .:? "matcher" .!= mempty
-          <*> (fmap P.moduleNameFromString <$> params .:? "currentModule")
-          <*> params .:? "options" .!= defaultCompletionOptions
+        npm <- params .:? "npm"
+        case npm of
+          Just value -> do
+            query <- parseNpmQuery value
+            options <- params .:? "options" .!= defaultCompletionOptions
+            current <- parseNpmCurrentModule params
+            pure (NpmComplete current (limitNpmQuery (coMaxResults options) query))
+          Nothing ->
+            Complete
+              <$> params .:? "filters" .!= []
+              <*> params .:? "matcher" .!= mempty
+              <*> (fmap P.moduleNameFromString <$> params .:? "currentModule")
+              <*> params .:? "options" .!= defaultCompletionOptions
       "caseSplit" -> do
         params <- o .: "params"
         CaseSplit
