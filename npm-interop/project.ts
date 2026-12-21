@@ -117,7 +117,12 @@ function describeRoot(dir: string) {
 
 // Whether Node.js, resolving from `from`, loads JavaScript of the same
 // physical package as the declarations TypeScript checked.
-function verifyImport(specifier: string, typesFile: string, result: RuntimeResolution, from: string): VerifiedImport | ResolutionError {
+function verifyImport(specifier: string, typesFile: string | undefined, result: RuntimeResolution, from: string): VerifiedImport | ResolutionError {
+  if (typesFile === undefined) {
+    const reason = "error" in result ? `Node.js cannot resolve it from ${from}: ${result.error}`
+      : "no installed declaration file identifies the runtime package"
+    return { specifier, message: `Cannot import '${specifier}': ${reason}` }
+  }
   const types = realpath(typesFile)
   const fail = (problem: string): ResolutionError => ({
     specifier,
@@ -143,7 +148,7 @@ const maxCharacters = 256 * 1024 * 1024
 export class NpmProject {
   readonly #files = new Map<string, ts.SourceFile>()
   #characters = 0
-  readonly #programs = new WeakMap<ts.Program, ProjectSnapshot & { imports: Map<string, string> }>()
+  readonly #programs = new WeakMap<ts.Program, ProjectSnapshot & { imports: Map<string, string | undefined> }>()
 
   createProgram(file: string, source: ts.SourceFile, options: ts.CompilerOptions): ts.Program {
     const root = path.resolve(file)
@@ -154,7 +159,7 @@ export class NpmProject {
     for (let dir = directory; !parents.has(canonical(dir)); dir = path.dirname(dir)) parents.add(canonical(dir))
 
     const probes: Probe[] = []
-    const imports = new Map<string, string>()
+    const imports = new Map<string, string | undefined>()
     // Memoize each disk lookup within this program. Keep answers until
     // capture so IDE requests and failed checks pay no hashing cost.
     function memo<T extends string | boolean | undefined>(kind: keyof typeof disk, read: (path: string) => T) {
@@ -215,10 +220,9 @@ export class NpmProject {
       resolveModuleNameLiterals: (literals, from, redirected, opts, containing) => literals.map(literal => {
         const mode = ts.getModeForUsageLocation(containing, literal, opts)
         const result = ts.resolveModuleName(literal.text, from, opts, host, moduleCache, redirected, mode)
-        const resolved = result.resolvedModule
-        // Our virtual modules contain only runtime imports. TypeScript
-        // reports any unresolved exports before runtime verification.
-        if (containing === source && resolved) imports.set(literal.text, resolved.resolvedFileName)
+        // Ambient declarations can satisfy TS without resolving a file.
+        // Every import in the generated module still needs a runtime check.
+        if (containing === source) imports.set(literal.text, result.resolvedModule?.resolvedFileName)
         return result
       }),
     }
@@ -235,7 +239,7 @@ export class NpmProject {
     const errors: ResolutionError[] = []
     runtime.length = 0
     specifiers.forEach((specifier, i) => {
-      const verified = verifyImport(specifier, imports.get(specifier)!, results[i]!, path.dirname(source.fileName))
+      const verified = verifyImport(specifier, imports.get(specifier), results[i]!, path.dirname(source.fileName))
       if ("message" in verified) errors.push(verified)
       else runtime.push(verified)
     })

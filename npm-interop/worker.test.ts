@@ -124,3 +124,17 @@ test("the worker bounds symbol queries and keeps them apart from builds", () => 
     assert.match(child.stderr, /Malformed request:.*symbols/)
   }
 })
+
+test("an ambient declaration cannot supply a missing runtime package", t => {
+  const { root, output } = project(t)
+  const dir = join(root, "node_modules/greeter")
+  write(join(dir, "index.d.ts"), '/// <reference path="./ambient.d.ts" />\nexport function now(): number')
+  write(join(dir, "ambient.d.ts"), 'declare module "phantom" { export function read(): string }')
+  const { errors } = request(output, [
+    { specifier: "greeter", name: "now", args: [], result: "Number" },
+    { specifier: "phantom", name: "read", args: [], result: "String" },
+  ])
+  assert.equal(errors.length, 1)
+  assert.equal(errors[0].index, 1)
+  assert.match(errors[0].message, /phantom.*cannot resolve/i)
+})
