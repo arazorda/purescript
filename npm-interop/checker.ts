@@ -1,5 +1,6 @@
 import { resolve } from "node:path"
 import ts from "typescript"
+import type { NpmProject } from "./project.ts"
 
 const types = { Int: "number", Number: "number", Boolean: "boolean", String: "string" }
 type Primitive = keyof typeof types
@@ -42,6 +43,25 @@ export type Arg =
   | { record: { readonly [key: string]: Arg } }
   | { ref: number }
   | { invoke: number }
+  | { callback: Callback }
+
+// A PureScript function passed as a top-level argument, with references. Each
+// input is a primitive or null, which PureScript leaves to TypeScript to infer
+// from the library's callback type. The result can be the type of input i
+// ({param: i}, as in x -> x), and Unit only when the callback is effectful.
+// An effectful callback with no inputs is Unit -> Effect t in PureScript.
+export interface Callback {
+  args: readonly (string | null)[]
+  result: string | { param: number }
+  effect: boolean
+}
+
+// The inputs a library passes to a callback, once inferred and checked.
+export interface CallbackInputs {
+  index: number
+  arg: number
+  args: ("String" | "Number" | "Boolean")[]
+}
 
 // A named export of a package, or with references a method of the result of
 // an earlier call, which stays its receiver.
@@ -54,7 +74,7 @@ export type CallRequest =
 // data becomes a record, copied field by field, and any other object is an
 // opaque handle named by the call that made it, only ever at the top level.
 export type Result =
-  | "String" | "Number" | "Boolean"
+  | "String" | "Number" | "Boolean" | "Unit"
   | { promise: Result }
   | { union: [Result, Result] }
   | { record: { [field: string]: Result } }
@@ -74,8 +94,10 @@ export interface BatchError extends ImportError {
   kind?: "import" | "call"
 }
 
+// 'callbacks' is only present when the batch passes callbacks, with an entry
+// for every callback in call and argument order.
 export type CallBatchResult =
-  | { js: string, results?: Result[] }
+  | { js: string, results?: Result[], callbacks?: CallbackInputs[] }
   | { errors: BatchError[] }
 
 // Words that cannot name a module-level binding in strict ES module code.
@@ -163,6 +185,61 @@ function isReference(arg: Arg): arg is { ref: number } | { invoke: number } {
 
 const referenced = (arg: { ref: number } | { invoke: number }) => "ref" in arg ? arg.ref : arg.invoke
 
+function isCallback(arg: Arg): arg is { callback: Callback } {
+  return typeof arg === "object" && arg !== null && "callback" in arg
+}
+
+const callbackInputs = ["String", "Number", "Boolean"]
+const callbackResults: Record<string, string> = { String: "string", Number: "number", Int: "number", Boolean: "boolean", Unit: "void" }
+
+function validateCallback(callback: Callback, position: string, scope: Scope, topLevel: boolean): string[] {
+  if (!scope.references) return [`The callback in ${position} needs a request with "references": true`]
+  if (!topLevel) return [`Unsupported callback in ${position}: callbacks must be top-level arguments`]
+  const problems: string[] = []
+  const { args, result, effect } = callback
+  args.forEach((input, j) => {
+    if (input === "Int") {
+      problems.push(`Unsupported input ${j + 1} of the callback in ${position}: a JavaScript number does not guarantee an Int; use Number`)
+    } else if (input !== null && !callbackInputs.includes(input)) {
+      problems.push(`Unsupported input ${j + 1} of the callback in ${position}: expected String, Number, Boolean or an inferred type, not '${input}'`)
+    }
+  })
+  if (typeof result === "object") {
+    if (!Number.isInteger(result.param) || result.param < 0 || result.param >= args.length) {
+      problems.push(`The result of the callback in ${position} names input ${JSON.stringify(result.param)}, which it does not have`)
+    }
+  } else if (result === "Unit") {
+    if (!effect) problems.push(`The callback in ${position} can only return Unit from an effect`)
+  } else if (!Object.hasOwn(callbackResults, result)) {
+    problems.push(`Unsupported result of the callback in ${position}: '${result}'`)
+  }
+  if (!args.length && !effect) {
+    problems.push(`The callback in ${position} has no inputs, so it must be an effect of Unit`)
+  }
+  return problems
+}
+
+// The TypeScript type of a callback as PureScript passes it: curried, with a
+// final thunk if effectful. An inferred input is a type parameter of its own
+// arrow, so applying the PureScript function to what the library passes
+// instantiates it, and {param: i} returns that same type.
+function callbackType({ args, result, effect }: Callback): string {
+  const input = (j: number) => args[j] === null ? `T${j}` : types[args[j] as Primitive]
+  const returned = typeof result === "object" ? input(result.param) : callbackResults[result]!
+  const body = effect ? `() => ${returned}` : returned
+  if (!args.length) return `(unit: undefined) => ${body}`
+  return args.map((arg, j) => `${arg === null ? `<T${j}>` : ""}(x${j}: ${input(j)}) => `).join("") + body
+}
+
+// The JavaScript function the library receives. Its inputs are typed by the
+// library's callback type, and passing them on to the PureScript function
+// checks each against the declared input. An effect runs once per invocation.
+function callbackValue({ args, effect }: Callback, path: string): string {
+  const inputs = args.map((_, j) => `x${j}`)
+  const applied = inputs.length ? `${path}${inputs.map(x => `(${x})`).join("")}` : `${path}(undefined)`
+  return `(${inputs.join(", ")}) => ${applied}${effect ? "()" : ""}`
+}
+
 function isMethod(request: CallRequest): request is { receiver: number, name: string, args: readonly Arg[] } {
   return "receiver" in request
 }
@@ -182,7 +259,7 @@ function validateIndex(target: unknown, what: string, scope: Scope): string[] {
   return []
 }
 
-function validateArg(arg: Arg, position: string, scope: Scope): string[] {
+function validateArg(arg: Arg, position: string, scope: Scope, topLevel = false): string[] {
   if (typeof arg === "string") return isPrimitive(arg) ? [] : [unsupported(arg, position)]
   if (isLiteral(arg)) {
     const { literal } = arg
@@ -196,6 +273,7 @@ function validateArg(arg: Arg, position: string, scope: Scope): string[] {
       validateArg(field, `field ${JSON.stringify(key)} of ${position}`, scope))
   }
   if (isReference(arg)) return validateIndex(referenced(arg), `The reference in ${position}`, scope)
+  if (isCallback(arg)) return validateCallback(arg.callback, position, scope, topLevel)
   return [`Unsupported ${position}: expected a primitive type, a literal or a record`]
 }
 
@@ -215,7 +293,7 @@ function validateCall(request: CallRequest, scope: Scope): string[] {
     }
     problems.push(...validateSpecifier(request.specifier))
   }
-  args.forEach((arg, i) => problems.push(...validateArg(arg, `argument ${i + 1}`, scope)))
+  args.forEach((arg, i) => problems.push(...validateArg(arg, `argument ${i + 1}`, scope, true)))
   return problems
 }
 
@@ -245,6 +323,7 @@ function argType(arg: Arg): string {
   if (typeof arg === "string") return types[arg as Primitive]
   if (isLiteral(arg)) return JSON.stringify(arg.literal)
   if (isReference(arg)) return "ref" in arg ? resultType(arg.ref) : `() => ${resultType(arg.invoke)}`
+  if (isCallback(arg)) return callbackType(arg.callback)
   const fields = Object.entries(arg.record).map(([name, field]) => `${property(name)}: ${argType(field)}`)
   return `{ ${fields.join("; ")} }`
 }
@@ -262,6 +341,7 @@ interface ArgumentContext {
 function argValue(arg: Arg, path: string, context?: ArgumentContext): string {
   if (typeof arg === "string") return path
   if (isLiteral(arg)) return JSON.stringify(arg.literal)
+  if (isCallback(arg)) return callbackValue(arg.callback, path)
   if (isReference(arg)) {
     if (!context) throw new Error("A nested call requires reference mode")
     if ("ref" in arg) {
@@ -327,6 +407,8 @@ type ${resultType(index)} = ${result}
 // Records reach PureScript as fresh objects with exactly their known fields,
 // also inside promises and unions. Returns undefined if nothing needs copying.
 function copyValue(result: Result, value: string): string | undefined {
+  // A TS void function may actually return a value. Discard it at the boundary.
+  if (result === "Unit") return "undefined"
   if (typeof result === "string" || "opaque" in result) return undefined
   if ("record" in result) {
     const fields = Object.entries(result.record).map(([name, inner]) =>
@@ -477,6 +559,7 @@ function toResult(type: ts.Type, inference: Inference, ancestors: readonly ts.Ty
   if (ancestors.includes(type)) return { problem: "Unsupported recursive result type" }
   const show = () => checker.typeToString(type)
   if (type.flags & ts.TypeFlags.Any) return { problem: "Cannot verify an untyped result (any)" }
+  if (references && inference.call !== undefined && (type.flags & ts.TypeFlags.Void)) return { result: "Unit" }
   if (type.flags & (ts.TypeFlags.Unknown | ts.TypeFlags.Never | ts.TypeFlags.Void | ts.TypeFlags.Undefined | ts.TypeFlags.Null)) {
     return { problem: `Unsupported result type '${show()}'` }
   }
@@ -492,6 +575,9 @@ function toResult(type: ts.Type, inference: Inference, ancestors: readonly ts.Ty
   if (isPromise(type, program)) {
     const [inner] = checker.getTypeArguments(type)
     if (!inner) return { problem: `Cannot read the value type of '${show()}'` }
+    if (references && inference.call !== undefined && (inner.flags & ts.TypeFlags.Void)) {
+      return { result: { promise: "Unit" } }
+    }
     const value = toResult(inner, nested, [...ancestors, type])
     return "result" in value ? { result: { promise: value.result } } : { problem: `${value.problem} in '${show()}'` }
   }
@@ -530,13 +616,76 @@ function toResult(type: ts.Type, inference: Inference, ancestors: readonly ts.Ty
   return { problem: `Unsupported result type '${show()}': expected string, number, boolean, a promise or a union of two` }
 }
 
-function callProblems(call: ts.CallExpression, inference: Inference): { problems: string[], result?: Result } {
+// The input a library passes to a callback, as PureScript can receive it.
+function callbackInput(type: ts.Type, checker: ts.TypeChecker): CallbackInputs["args"][number] | string {
+  const show = checker.typeToString(type)
+  if (type.flags & ts.TypeFlags.Any) return "the library passes any"
+  if (type.flags & (ts.TypeFlags.Unknown | ts.TypeFlags.Never | ts.TypeFlags.Void | ts.TypeFlags.Undefined | ts.TypeFlags.Null)) {
+    return `unsupported type '${show}'`
+  }
+  for (const [input, primitive] of [
+    ["String", checker.getStringType()],
+    ["Number", checker.getNumberType()],
+    ["Boolean", checker.getBooleanType()],
+  ] as const) {
+    if (checker.isTypeAssignableTo(type, primitive)) return input
+  }
+  return `unsupported type '${show}': expected string, number or boolean`
+}
+
+// Every top-level arrow of a call with references is a callback. TypeScript
+// has typed its parameters from the library's callback type, and passing them
+// to the PureScript function has checked them against declared inputs. What
+// is left: inputs the library may omit, and inputs PureScript cannot hold.
+function callbackProblems(call: ts.CallExpression, checker: ts.TypeChecker, index: number) {
+  const problems: string[] = []
+  const callbacks: CallbackInputs[] = []
+  call.arguments.forEach((argument, arg) => {
+    if (!ts.isArrowFunction(argument)) return
+    const position = `the callback in argument ${arg + 1}`
+    const contextual = checker.getContextualType(argument)
+    const signatures = contextual
+      ? checker.getSignaturesOfType(checker.getNonNullableType(contextual), ts.SignatureKind.Call)
+      : []
+    if (signatures.length !== 1) {
+      problems.push(`Cannot check ${position}: the declaration does not give it a single function type`)
+      return
+    }
+    const declared = signatures[0]!.parameters.map(p => p.valueDeclaration)
+    const rest = declared.findIndex(d => !!d && ts.isParameter(d) && !!d.dotDotDotToken)
+    const inputs: CallbackInputs["args"] = []
+    argument.parameters.forEach((parameter, j) => {
+      const declaration = declared[j]
+      const input = `Input ${j + 1} of ${position}`
+      if (rest >= 0 && j >= rest) {
+        problems.push(`${input} comes from a rest parameter, so the library may not pass it`)
+      } else if (!declaration || !ts.isParameter(declaration)) {
+        problems.push(`${input} is not passed by the library`)
+      } else if (checker.isOptionalParameter(declaration)) {
+        problems.push(`${input} is optional, so the library may not pass it`)
+      } else {
+        const type = callbackInput(checker.getTypeAtLocation(parameter), checker)
+        if (callbackInputs.includes(type)) inputs.push(type as CallbackInputs["args"][number])
+        else problems.push(`${input}: ${type}`)
+      }
+    })
+    if (inputs.length === argument.parameters.length) callbacks.push({ index, arg, args: inputs })
+  })
+  return { problems, callbacks }
+}
+
+function callProblems(call: ts.CallExpression, inference: Inference): { problems: string[], result?: Result, callbacks?: CallbackInputs[] } {
   const { checker } = inference
   if (!checker.getResolvedSignature(call)) return { problems: ["Cannot resolve the call"] }
   const problems = argumentProblems(call, checker)
+  const callbacks = inference.references && inference.call !== undefined
+    ? callbackProblems(call, checker, inference.call)
+    : undefined
+  if (callbacks) problems.push(...callbacks.problems)
   const inferred = toResult(checker.getTypeAtLocation(call), inference)
+  const found = callbacks?.callbacks.length ? { callbacks: callbacks.callbacks } : {}
   return "result" in inferred
-    ? { problems, result: inferred.result }
+    ? { problems, result: inferred.result, ...found }
     : { problems: [...problems, inferred.problem] }
 }
 
@@ -566,25 +715,33 @@ interface Check {
   // TypeScript diagnostics, which cannot be attributed to one entry.
   diagnostics: { code: number, message: string }[]
   // Further problems and the inferred result of each entry, in entry order.
-  entries: { problems: string[], result?: Result }[]
+  entries: { problems: string[], result?: Result, callbacks?: CallbackInputs[] }[]
   emit(): string
 }
 
 // Check and emit one virtual module. Resolve packages beside the eventual
 // output, so the check sees the consumer's dependencies rather than ours.
-function check(directory: string, entries: readonly Entry[], host: ts.CompilerHost, references: boolean): Check {
+function check(directory: string, entries: readonly Entry[], host: ts.CompilerHost | NpmProject, references: boolean): Check {
   const file = resolve(directory, "__purs_npm.mts")
   const generate = (copies?: ReadonlyMap<number, Result>) => entries.map(entry =>
     entry.kind === "import" ? adapter(entry.request, entry.index)
     : references ? referenceAdapter(entry.request, entry.index, copies)
     : callAdapter(entry.request, entry.index)).join("")
   const source = ts.createSourceFile(file, generate(), ts.ScriptTarget.ES2022, true)
-  const program = ts.createProgram([file], options, {
+  const program = "createProgram" in host ? host.createProgram(file, source, options) : ts.createProgram([file], options, {
     ...host,
     getSourceFile: (path, ...rest) => path === file ? source : host.getSourceFile(path, ...rest),
   })
   const diagnostics = ts.getPreEmitDiagnostics(program)
     .map(d => ({ code: d.code, message: ts.flattenDiagnosticMessageText(d.messageText, "\n") }))
+  // Resolution failures identify their own import, unlike TypeScript
+  // diagnostics. Avoid rechecking an entire batch one call at a time.
+  const resolutionErrors = new Map<string, string>()
+  if (!diagnostics.length && "resolutionErrors" in host) {
+    for (const { specifier, message } of host.resolutionErrors(program, source)) {
+      resolutionErrors.set(specifier, message)
+    }
+  }
   const calls = new Map<string, ts.CallExpression>()
   ;(function visit(node: ts.Node): void {
     if (ts.isCallExpression(node)) {
@@ -595,6 +752,10 @@ function check(directory: string, entries: readonly Entry[], host: ts.CompilerHo
   })(source)
   const checker = program.getTypeChecker()
   const results = diagnostics.length ? [] : entries.map(entry => {
+    if ("specifier" in entry.request) {
+      const error = resolutionErrors.get(entry.request.specifier)
+      if (error) return { problems: [error] }
+    }
     const call = calls.get(targetName(entry))
     if (!call) throw new Error(`The generated call to ${targetName(entry)} is missing`)
     if (entry.kind === "import") return { problems: importProblems(call, checker) }
@@ -631,7 +792,7 @@ const describe = ({ code, message }: { code: number, message: string }) => `TS${
  * returned with the zero-based index of the import or call that caused them;
  * anything else throws.
  */
-export function checkBatch(directory: string, request: BatchRequest): CallBatchResult {
+export function checkBatch(directory: string, request: BatchRequest, project?: NpmProject): CallBatchResult {
   const { imports = [], calls } = request
   const references = request.references === true
   const mixed = request.imports !== undefined && calls !== undefined
@@ -651,7 +812,7 @@ export function checkBatch(directory: string, request: BatchRequest): CallBatchR
     if (problems.length) problems.forEach(p => fail({ kind: "call", index }, p))
     else valid.push({ kind: "call", index, request })
   })
-  const host = batchHost()
+  const host = project ?? batchHost()
   const report = (entry: Entry, result: Check["entries"][number] | undefined) =>
     result?.problems.forEach(p => fail(entry, p))
   const rank = (e: BatchError) => e.kind === "call" ? 1 : 0
@@ -663,7 +824,9 @@ export function checkBatch(directory: string, request: BatchRequest): CallBatchR
       if (errors.length) return sorted()
       const js = whole.emit()
       if (calls === undefined) return { js }
-      return { js, results: whole.entries.filter((_, i) => valid[i]!.kind === "call").map(e => e.result!) }
+      const results = whole.entries.filter((_, i) => valid[i]!.kind === "call").map(e => e.result!)
+      const callbacks = whole.entries.flatMap(e => e.callbacks ?? [])
+      return callbacks.length ? { js, results, callbacks } : { js, results }
     }
   }
   // Check each entry alone, with the earlier calls it depends on, so every

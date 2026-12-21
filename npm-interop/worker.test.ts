@@ -1,6 +1,8 @@
 import assert from "node:assert/strict"
-import { spawnSync } from "node:child_process"
+import { spawn, spawnSync } from "node:child_process"
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { once } from "node:events"
+import { createInterface } from "node:readline"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { test, type TestContext } from "node:test"
@@ -8,7 +10,7 @@ import { pathToFileURL } from "node:url"
 
 const worker = join(import.meta.dirname, "worker.ts")
 
-// Runs the worker the way the compiler does: one process, stdin to EOF.
+// The standalone one-shot CLI also accepts input to EOF.
 function run(input: string, cwd = tmpdir()) {
   const child = spawnSync(process.execPath, [worker], { input, cwd, encoding: "utf8" })
   return { status: child.status, stdout: child.stdout, stderr: child.stderr }
@@ -189,4 +191,31 @@ test("rejects malformed requests with a nonzero exit and no output", () => {
     assert.equal(child.stdout, "", input)
     assert.match(child.stderr, /Malformed request/, input)
   }
+})
+
+test("the compiler session rechecks declarations, recovers from contract errors and checks runtime files", { timeout: 30000 }, async t => {
+  const { root, output } = project(t)
+  const child = spawn(process.execPath, ["--experimental-import-meta-resolve", "--", worker, "--stdio"])
+  t.after(() => { child.kill() })
+  const exit = once(child, "exit")
+  const messages = createInterface({ input: child.stdout })[Symbol.asyncIterator]()
+  let stderr = ""
+  child.stderr.setEncoding("utf8").on("data", chunk => { stderr += chunk })
+  const check = async () => {
+    const calls = [{ specifier: "other", name: "greet", args: ["Int"] }]
+    child.stdin.write(JSON.stringify({ directory: output, references: true, calls }) + "\n")
+    const next = await messages.next()
+    assert.ok(!next.done, stderr)
+    return JSON.parse(next.value)
+  }
+  assert.deepEqual((await check()).results, ["Number"])
+  const dir = join(root, "node_modules", "other")
+  write(join(dir, "index.d.ts"), "export declare function greet(x: string): string")
+  assert.match((await check()).errors[0].message, /number.*string/)
+  write(join(dir, "index.d.ts"), "export declare function greet(x: number): string")
+  assert.deepEqual((await check()).results, ["String"])
+  rmSync(join(dir, "index.js"))
+  assert.match((await check()).errors[0].message, /other.*(runtime|[.]js)/i)
+  child.stdin.end()
+  assert.equal((await exit)[0], 0, stderr)
 })

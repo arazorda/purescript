@@ -1,6 +1,8 @@
-// Batch protocol for the compiler: `node worker.ts` once per module.
+// Compiler protocol: node --experimental-import-meta-resolve -- worker.ts --stdio
+// One JSON object per UTF-8 line, with a response in the same order. The
+// one-shot CLI also accepts a single (possibly multi-line) request to EOF.
 //
-// stdin, read to EOF, one UTF-8 JSON object with imports, calls or both:
+// Each UTF-8 JSON request has imports, calls or both:
 //   { directory: string,
 //     imports?: [{ specifier, name, args: Primitive[], result: Primitive }],
 //     calls?: [{ specifier, name, args: Arg[] }],
@@ -10,13 +12,21 @@
 // a method of the result of earlier call i, and an Arg may also be { ref: i },
 // the result of earlier call i, or { invoke: i }, the effect of earlier call i,
 // run once when the enclosing call runs. Each i is smaller than the index of
-// the call that uses it.
+// the call that uses it. A top-level Arg may also be a PureScript function,
+//   { callback: { args: ("String" | "Number" | "Boolean" | null)[],
+//                 result: "String" | "Number" | "Int" | "Boolean" | "Unit" | { param: i },
+//                 effect: boolean } }
+// where null is an input inferred from the library's callback type, and the
+// success response then adds callbacks: [{ index, arg, args }] with the
+// inputs of every callback.
 // stdout, one JSON object, exit code 0:
 //   { js: string }                                   all imports check
 //   { js: string, results: Result[] }                with calls, one per call
 //   { errors: [{ index: number, message: string }] } contract failures
 //   Result = "String" | "Number" | "Boolean" | { promise: Result } | { union: [Result, Result] }
 //          | { record: { [field]: Result } } | { opaque: i }   (with references)
+// A direct void or Promise<void> result in reference mode becomes "Unit"
+// or { promise: "Unit" }. Both adapters discard the runtime return value.
 //   { opaque: i } only describes call i's own result, never a nested value.
 // Errors carry kind: "import" | "call" only when a request has both arrays.
 // Call i is exported as $npmCall<i>: the receiver if any, then one curried
@@ -24,8 +34,10 @@
 // A malformed request or an internal failure exits nonzero with a message on
 // stderr and nothing on stdout.
 import { resolve } from "node:path"
+import { createInterface } from "node:readline"
+import { NpmProject } from "./project.ts"
 import { text } from "node:stream/consumers"
-import { checkBatch, type Arg, type BatchRequest, type CallRequest, type ImportRequest } from "./checker.ts"
+import { checkBatch, type Arg, type BatchRequest, type CallRequest, type Callback, type ImportRequest } from "./checker.ts"
 
 class MalformedRequest extends Error {}
 
@@ -54,10 +66,31 @@ function earlier(value: unknown, path: string, scope: Scope): number {
   return value
 }
 
-function arg(value: unknown, path: string, scope: Scope): Arg {
+// A callback's shape. Its type names are checked against the library later,
+// so an unsupported name such as "Int" for an input is a contract error.
+function callback(value: unknown, path: string): Callback {
+  if (!isObject(value)) fail(path, "an object")
+  if (!Array.isArray(value.args)) fail(`${path}.args`, "an array")
+  const args = value.args.map((input: unknown, j) => input === null ? null : string(input, `${path}.args[${j}]`))
+  const { result, effect } = value
+  if (typeof effect !== "boolean") fail(`${path}.effect`, "a boolean")
+  if (typeof result === "string") return { args, result, effect }
+  if (isObject(result) && Object.keys(result).length === 1 &&
+    typeof result.param === "number" && Number.isInteger(result.param)) {
+    return { args, result: { param: result.param }, effect }
+  }
+  return fail(`${path}.result`, "a type name or {param: i}")
+}
+
+function arg(value: unknown, path: string, scope: Scope, topLevel = true): Arg {
   if (typeof value === "string") return value
   if (isObject(value)) {
     const keys = Object.keys(value)
+    if (keys.length === 1 && keys[0] === "callback") {
+      if (!scope.references) fail(path, `absent without "references": true`)
+      if (!topLevel) fail(path, "a top-level argument, not a record field, to be a callback")
+      return { callback: callback(value.callback, `${path}.callback`) }
+    }
     if (keys.length === 1 && keys[0] === "ref") return { ref: earlier(value.ref, `${path}.ref`, scope) }
     if (keys.length === 1 && keys[0] === "invoke") return { invoke: earlier(value.invoke, `${path}.invoke`, scope) }
     if (keys.length === 1 && keys[0] === "literal") {
@@ -71,12 +104,12 @@ function arg(value: unknown, path: string, scope: Scope): Arg {
       if (!isObject(value.record)) fail(`${path}.record`, "an object")
       return {
         record: Object.fromEntries(Object.entries(value.record).map(([key, field]) =>
-          [key, arg(field, `${path}.record[${JSON.stringify(key)}]`, scope)])),
+          [key, arg(field, `${path}.record[${JSON.stringify(key)}]`, scope, false)])),
       }
     }
   }
   return fail(path, scope.references
-    ? "a type name, {literal}, {record}, {ref} or {invoke}"
+    ? "a type name, {literal}, {record}, {ref}, {invoke} or {callback}"
     : "a type name, {literal} or {record}")
 }
 
@@ -126,9 +159,19 @@ export function parseRequest(input: string): BatchRequest & { directory: string 
   return parsed
 }
 
+function respond(input: string, project: NpmProject) {
+  const { directory, ...request } = parseRequest(input)
+  process.stdout.write(JSON.stringify(checkBatch(directory, request, project)) + "\n")
+}
+
 try {
-  const { directory, ...request } = parseRequest(await text(process.stdin))
-  process.stdout.write(JSON.stringify(checkBatch(directory, request)) + "\n")
+  const project = new NpmProject()
+  if (process.argv[2] === "--stdio") {
+    const lines = createInterface({ input: process.stdin, crlfDelay: Infinity })
+    for await (const line of lines) respond(line, project)
+  } else {
+    respond(await text(process.stdin), project)
+  }
 } catch (error) {
   process.stderr.write(`${error instanceof MalformedRequest ? error.message : (error as Error).stack ?? error}\n`)
   process.exitCode = error instanceof MalformedRequest ? 2 : 1
