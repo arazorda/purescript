@@ -116,3 +116,53 @@ test("deleted runtime JavaScript misses the cache", async t => {
   rmSync(path("node_modules/alpha/index.js"))
   assert.equal(load(request), undefined)
 })
+
+test("accepts and caches node:* built-ins checked against @types/node, and rejects spoofed declarations", async t => {
+  const { path, install } = workspace(t)
+  const request = {
+    tag: "check" as const,
+    directory: path("output/Main"),
+    calls: [{ binding: "call0", member: "randomInt", target: { tag: "package" as const, specifier: "node:crypto" }, args: [{ tag: "literal" as const, value: 10 }] }],
+  }
+  // Without @types/node, node:crypto fails.
+  assert.equal((await problems(new NpmProject(), request)).length > 0, true)
+  // A third-party ambient declaration for node:crypto is rejected.
+  install("node_modules/spoof", { type: "module", main: "index.js", types: "index.d.ts" }, {
+    "index.js": "export const ok = () => 1",
+    "index.d.ts": '/// <reference path="./ambient.d.ts" />\nexport declare function ok(): number',
+    "ambient.d.ts": 'declare module "node:crypto" { export function randomInt(n: number): number }',
+  })
+  const spoofed = {
+    ...request,
+    calls: [
+      { binding: "call0", member: "ok", target: { tag: "package" as const, specifier: "spoof" }, args: [] },
+      { ...request.calls[0]!, binding: "call1" },
+    ],
+  }
+  assert.match(String(await problems(new NpmProject(), spoofed)), /@types\/node|Cannot find/)
+  // With @types/node installed, node:crypto checks and hits the cache cleanly.
+  mkdirSync(path("node_modules/@types"), { recursive: true })
+  symlinkSync(join(import.meta.dirname, "node_modules/@types/node"), path("node_modules/@types/node"), "dir")
+  const project = new NpmProject()
+  assert.deepEqual(await problems(project, request), [])
+  assert.deepEqual(await cache(project, request), load(request))
+  // Dual ESM/CJS packages check their ESM ("import") declaration.
+  install("node_modules/dual", {
+    exports: {
+      ".": {
+        import: { types: "./index.d.mts", default: "./index.mjs" },
+        require: { types: "./index.d.cts", default: "./index.cjs" },
+      },
+    },
+  }, {
+    "index.d.mts": "export declare function hello(): string",
+    "index.mjs": 'export const hello = () => "esm"',
+    "index.d.cts": "export declare function hello(): number",
+    "index.cjs": "exports.hello = () => 1",
+  })
+  const dual = await check(project, path("output/Main"), [
+    { binding: "call0", member: "hello", target: { tag: "package", specifier: "dual" }, args: [] },
+  ])
+  assert.ok("response" in dual, JSON.stringify(dual))
+  assert.deepEqual(dual.response.calls[0]!.result, { tag: "String" })
+})

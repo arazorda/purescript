@@ -38,7 +38,8 @@ export function load(request: Request): Checked | undefined {
   const parent = pathToFileURL(fileOf(request)).href
   const fresh = entry.reads.every(([kind, path, answer]) => digest(disk[kind](path)) === answer) &&
     entry.packages.every(({ specifier, url }) =>
-      attempt(() => import.meta.resolve(specifier, parent), undefined) === url && disk.fileExists(fileURLToPath(url)))
+      attempt(() => import.meta.resolve(specifier, parent), undefined) === url &&
+      (!url.startsWith("file:") || disk.fileExists(fileURLToPath(url))))
   return fresh ? entry.response : undefined
 }
 

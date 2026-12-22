@@ -20,9 +20,11 @@ export type Arg =
   | { tag: "literal", value: boolean | number | string }
   | { tag: "record", fields: [name: string, field: Arg][] }
   | { tag: "items", items: Arg[] }
-  // An array of unknown length, and a promise of something or of nothing.
+  // An array of unknown length, a nullable value, and a promise of something or of nothing.
   | { tag: "array", item: Arg }
+  | { tag: "nullable", value: Arg }
   | { tag: "promise", value: Arg | null }
+  | { tag: "uint8array" }
   | { tag: "foreign" }
   // The value of an earlier call, or its effect to run with this one.
   | { tag: "result" | "effect", call: string }
@@ -31,7 +33,8 @@ export type Arg =
 export type Output = { tag: "value", type: Primitive } | { tag: "unit" } | { tag: "input", index: number }
 
 export type Type =
-  | { tag: JSPrimitive | "Unit" | "Foreign" | "Opaque" }
+  | { tag: JSPrimitive | "Unit" | "Uint8Array" | "Foreign" | "Opaque" }
+  | { tag: "nullable", value: Type }
   | { tag: "promise", value: Type }
   | { tag: "array", item: Type }
   | { tag: "union", members: [Type, Type] }

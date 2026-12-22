@@ -76,7 +76,9 @@ instance A.FromJSON CheckedCall where
 resultType :: Text -> A.Object -> Aeson.Parser SourceType
 resultType tag o = case tag of
   "Unit" -> pure unitType
+  "Uint8Array" -> pure uint8ArrayType
   "Foreign" -> pure foreignType
+  "nullable" -> srcTypeApp nullableType <$> (o .: "value" >>= nested)
   "array" -> srcTypeApp tyArray <$> (o .: "item" >>= nested)
   "promise" -> srcTypeApp promiseType <$> (o .: "value" >>= nested)
   "union" -> do
@@ -95,12 +97,17 @@ named name = maybe (fail $ "unknown type " <> T.unpack name) pure $ lookup name 
 primitives :: [(SourceType, Text)]
 primitives = [(tyInt, "Int"), (tyNumber, "Number"), (tyString, "String"), (tyBoolean, "Boolean")]
 
-unitType, effectType, promiseType, unionType, foreignType :: SourceType
+unitType, effectType, promiseType, unionType, foreignType, nullableType, arrayViewType, uint8Type, uint8ArrayType, uint8ArraySynonym :: SourceType
 unitType = typeFrom "Data.Unit" "Unit"
 effectType = typeFrom "Effect" "Effect"
 promiseType = typeFrom "JS.Npm" "Promise"
 unionType = typeFrom "JS.Npm" "JSUnion"
 foreignType = typeFrom "Foreign" "Foreign"
+nullableType = typeFrom "Data.Nullable" "Nullable"
+arrayViewType = typeFrom "Data.ArrayBuffer.Types" "ArrayView"
+uint8Type = typeFrom "Data.ArrayBuffer.Types" "Uint8"
+uint8ArrayType = srcTypeApp arrayViewType uint8Type
+uint8ArraySynonym = typeFrom "Data.ArrayBuffer.Types" "Uint8Array"
 
 typeFrom :: Text -> Text -> SourceType
 typeFrom mn = srcTypeConstructor . Qualified (ByModuleName (ModuleName mn)) . ProperName
@@ -198,11 +205,12 @@ resolveNpm infer check candidates desugared = do
   where
   describe pos = either (throwError . npmError pos) pure
 
-  matches (declared, (pos, _)) (CheckedCall actual _) = unless (fmap sortRows actual == Just (sortRows declared)) . throwError . npmError pos $
+  matches (declared, (pos, _)) (CheckedCall actual _) = unless (fmap normalize actual == Just (normalize declared)) . throwError . npmError pos $
     "TypeScript infers " <> maybe "a library object" pretty actual <> " for the result, which is not " <> pretty declared <> "."
 
-  sortRows = everywhereOnTypes $ \case
+  normalize = everywhereOnTypes $ \case
     row@RCons{} -> rowFromList (rowToSortedList row)
+    ty | ty == uint8ArraySynonym -> uint8ArrayType
     ty -> ty
 
   -- An opaque result has a private nominal type, so PureScript's own export
@@ -220,7 +228,8 @@ supportImports :: [Declaration] -> UsedImports
 supportImports decls = M.fromListWith (<>)
   [ (origin, [Qualified (maybe ByNullSourcePos ByModuleName alias) (TyName name)])
   | ImportDeclaration _ origin _ alias <- decls
-  , TypeConstructor _ (Qualified (ByModuleName from) name) <- [effectType, promiseType, unionType, foreignType]
+  , TypeConstructor _ (Qualified (ByModuleName from) name) <-
+      [effectType, promiseType, unionType, foreignType, nullableType, arrayViewType, uint8Type, uint8ArraySynonym]
   , origin == from
   ]
 
@@ -343,13 +352,16 @@ dataType :: SourceType -> Either Text A.Value
 dataType ty
   | Just name <- lookup ty primitives = pure $ tagged "value" ["type" .= name]
   | ty == foreignType = pure $ tagged "foreign" []
+  | ty == uint8ArrayType || ty == uint8ArraySynonym = pure $ tagged "uint8array" []
+  | TypeApp _ nullable inner <- ty, nullable == nullableType =
+      (\described -> tagged "nullable" ["value" .= described]) <$> dataType inner
   | TypeApp _ array item <- ty, array == tyArray = (\described -> tagged "array" ["item" .= described]) <$> dataType item
   | TypeApp _ promise settled <- ty, promise == promiseType =
       (\described -> tagged "promise" ["value" .= described]) <$> if settled == unitType then pure A.Null else dataType settled
   | TypeApp _ rec row <- ty, rec == tyRecord, (items, rest) <- rowToList row, isREmpty rest =
       record [(runLabel i.rowListLabel, i.rowListType) | i <- items] dataType
   | otherwise = Left $ "Unsupported argument type " <> pretty ty
-      <> ". Use Int, Number, String, Boolean, Foreign, or an array, closed record or promise of these. If the type is not determined, annotate the argument, such as (input :: String)."
+      <> ". Use Int, Number, String, Boolean, Uint8Array, Foreign, or a nullable, array, closed record or promise of these. If the type is not determined, annotate the argument, such as (input :: String)."
 
 -- | An input without a type gets the one the library passes. The result may be
 -- such an input, as in @\\x -> x@.

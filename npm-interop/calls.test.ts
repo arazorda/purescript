@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { test, type TestContext } from "node:test"
@@ -37,6 +37,7 @@ function project(t: TestContext) {
     export declare function scale(n: 1 | 2 | number): number
     export declare function many(flag: boolean): string | number | boolean
     export declare function maybe(): string | undefined
+    export declare function onlyNull(): null
     export declare function loose(x: any): string
     export declare function bag(options: { [key: string]: any }): string
     export declare function free<T>(): T
@@ -53,6 +54,7 @@ function project(t: TestContext) {
       next(by: number): number
     }
     export declare function counter(label: string): Counter
+    export declare function maybeCounter(): Counter | undefined
     export declare function wrap<T>(value: T): { value: T }
     export declare function either(flag: boolean): Counter | string
     export declare function maybe(): { name: string; age?: number }
@@ -62,6 +64,7 @@ function project(t: TestContext) {
     export declare function items(): string[] & { first: string }
     export declare function pending(): Promise<Counter>
     export declare function shapes(flag: boolean): { a: number } | { b: string }
+    export declare function shapesMaybe(flag: boolean): { a: number } | { b: string } | undefined
     export declare function remote(flag: boolean): Promise<{ n: number }> | { n: number }
     export declare function mixed(flag: boolean): { n: number } | string
     export declare function shapesLater(flag: boolean): Promise<{ a: number } | { b: string }>
@@ -105,7 +108,12 @@ function project(t: TestContext) {
     export declare function unknown(): unknown
     export declare function anys(): any[]
     export declare function bag(): { value: any }
+    export declare function maybeBag(): { value: any } | null
     export declare function named(x: { value: string }): string
+    export declare function maybeNamed(x: { value: string } | null): string
+    export declare function acceptNull(x: string | null): string
+    export declare function acceptUndef(x?: string): string
+    export declare function acceptNullableRow(x: { tags: string[] } | null): number
     export declare const anything: any
     export declare function wait(work: Promise<unknown>): void | undefined
     export declare function waitText(work: Promise<string>): void
@@ -124,9 +132,14 @@ function project(t: TestContext) {
     export const batch = async (items, mode) => ({ items, mode })
     export const wait = work => { work.catch(() => {}); return "ignored" }
     export const waitRow = async work => (await work).tags.push("changed")
+    export const acceptNullableRow = row => row ? row.tags.push("changed") : 0
   `)
   const output = join(root, "output", "Main")
   const npm = new NpmProject()
+  const linkNodeTypes = () => {
+    mkdirSync(join(root, "node_modules", "@types"), { recursive: true })
+    symlinkSync(join(import.meta.dirname, "node_modules", "@types", "node"), join(root, "node_modules", "@types", "node"), "dir")
+  }
   const run = (calls: Omit<Call, "binding">[]) => check(npm, output, calls.map((call, i) => ({ binding: `call${i}`, ...call })))
   async function accepted(calls: Omit<Call, "binding">[]) {
     const outcome = await run(calls)
@@ -134,6 +147,9 @@ function project(t: TestContext) {
     return outcome.response
   }
   return {
+    root,
+    pkg,
+    linkNodeTypes,
     accepted,
     // Check each call alone, since a type error hides any later problems.
     async rejected(calls: Omit<Call, "binding">[]) {
@@ -150,9 +166,10 @@ function project(t: TestContext) {
 
 const value = (type: Primitive): Arg => ({ tag: "value", type })
 const literal = (value: boolean | string | number): Arg => ({ tag: "literal", value })
-const [foreign, nothing]: Arg[] = [{ tag: "foreign" }, { tag: "promise", value: null }]
+const [foreign, uint8array, nothing]: Arg[] = [{ tag: "foreign" }, { tag: "uint8array" }, { tag: "promise", value: null }]
 const items = (...items: Arg[]): Arg => ({ tag: "items", items })
 const array = (item: Arg): Arg => ({ tag: "array", item })
+const nullable = (value: Arg): Arg => ({ tag: "nullable", value })
 const promise = (value: Arg): Arg => ({ tag: "promise", value })
 const result = (call: string): Arg => ({ tag: "result", call })
 const record = (fields: Record<string, Arg>): Arg => ({ tag: "record", fields: Object.entries(fields) })
@@ -180,7 +197,7 @@ test("normalizes results with plain values before promises", async t => {
 test("rejects what meets any and results PureScript cannot represent", async t => {
   const calls = [
     data("many", value("Boolean")),
-    data("maybe"),
+    data("onlyNull"),
     data("loose", value("Int")),
     data("bag", record({ anything: literal(1) })),
     data("big"),
@@ -204,15 +221,16 @@ test("never lets an opaque value or an unsafe type leak into data", async t => {
   const { accepted, rejected } = project(t)
   assert.deepEqual(await rejected([
     counter("counter", value("String")),
+    counter("maybeCounter"),
     counter("nested"),
     counter("pending"),
     counter("either", value("Boolean")),
-    counter("maybe"),
     counter("open"),
     counter("empty"),
+    counter("shapesMaybe", value("Boolean")),
     counter("shapesLater", value("Boolean")),
     counter("wrap", value("String")),
-  ]), ["nested", "pending", "either", "maybe", "open", "empty", "shapesLater"])
+  ]), ["maybeCounter", "nested", "pending", "either", "open", "empty", "shapesMaybe", "shapesLater"])
   await assert.rejects(accepted([counter("counter", value("String")), counter("wrap", { tag: "result", call: "call0" })]))
 })
 
@@ -352,8 +370,204 @@ test("an any that a call returned meets nothing but any and unknown", async t =>
   await after(lists("anys"), lists("join", result("call0")))
   await after(data("hidden"), lists("waitText", result("call0")))
   await after(lists("bag"), lists("named", result("call0")), method("value"))
+  await after(lists("maybeBag"), lists("maybeNamed", result("call0")))
   await after(lists("split", literal("ab")), lists("loose", result("call0")))
-  assert.deepEqual(await rejected([lists("anything"), lists("waitAny", promise(value("String")))]), ["anything", "waitAny"])
+  assert.deepEqual(await rejected([lists("anything"), lists("waitAny", promise(value("String"))), lists("loose", nullable(value("String")))]),
+    ["anything", "waitAny", "loose"])
+})
+
+test("optional fields and nullish unions map to nullable without weakening null safety", async t => {
+  const { accepted, rejected, load } = project(t)
+  const { calls } = await accepted([
+    data("maybe"),
+    counter("maybe"),
+    lists("maybe"),
+    lists("acceptNull", nullable(value("String"))),
+    lists("acceptNullableRow", nullable(record({ tags: array(value("String")) }))),
+  ])
+  const [string, number] = [{ tag: "String" }, { tag: "Number" }]
+  assert.deepEqual(calls.map(call => call.result), [
+    { tag: "nullable", value: string },
+    { tag: "record", fields: [["name", string], ["age", { tag: "nullable", value: number }]] },
+    { tag: "array", item: { tag: "nullable", value: string } },
+    string,
+    number,
+  ])
+  // PureScript Nullable can be null at runtime, so TypeScript rejects it where only undefined is allowed.
+  assert.deepEqual(await rejected([
+    lists("acceptUndef", nullable(value("String"))),
+    lists("text", nullable(value("String"))),
+  ]), ["acceptUndef", "text"])
+  const adapter = await load([lists("acceptNullableRow", nullable(record({ tags: array(value("String")) })))])
+  assert.equal(adapter.call0(null)(), 0)
+  const tags = ["a"]
+  assert.equal(adapter.call0({ tags })(), 2)
+  assert.deepEqual(tags, ["a"])
+})
+
+test("sharp-style default export, literal unions, Buffer/Uint8Array and optional OutputInfo", async t => {
+  const env = project(t)
+  env.linkNodeTypes()
+  const dir = join(env.root, "node_modules", "sharp-like")
+  write(join(dir, "package.json"), JSON.stringify({
+    name: "sharp-like",
+    exports: {
+      ".": {
+        import: { types: "./dist/index.d.mts", default: "./dist/index.mjs" },
+        require: { types: "./dist/index.d.cts", default: "./dist/index.cjs" },
+      },
+    },
+  }))
+  // Deliberately incompatible CJS declarations to verify ESM (.d.mts) is chosen.
+  write(join(dir, "dist/index.d.cts"), "declare function wrong(): bigint; export = wrong;")
+  write(join(dir, "dist/index.cjs"), "module.exports = () => 0n;")
+  write(join(dir, "dist/index.d.mts"), `
+    /// <reference types="node" />
+    export type Channels = 1 | 2 | 3 | 4
+    export type CreateChannels = 3 | 4
+    export interface FormatEnum { webp: string; png: string; jpeg: string }
+    export interface OutputInfo {
+      format: keyof FormatEnum
+      width: number
+      height: number
+      channels: Channels
+      size: number
+      premultiplied: boolean
+      cropOffsetLeft?: number | undefined
+    }
+    export interface SharpLike {
+      resize(width: number, height: number): SharpLike
+      toFormat(format: keyof FormatEnum): SharpLike
+      toBuffer(options?: { resolveWithObject: false }): Promise<Buffer<ArrayBuffer>>
+      toBuffer(options: { resolveWithObject: true }): Promise<{ data: Buffer<ArrayBuffer>; info: OutputInfo }>
+    }
+    export interface Options {
+      create?: { width: number; height: number; channels: CreateChannels; background: string | Record<string, any> }
+    }
+    declare function sharpLike(options: Options): SharpLike
+    declare function sharpLike(input: Buffer | Uint8Array): SharpLike
+    export default sharpLike
+    export declare function bytesOrRecord(flag: boolean): Uint8Array | { n: number }
+    export declare function badInt8(): Int8Array
+    export declare function badBuffer(): ArrayBuffer
+    export declare function badView(): DataView
+    export declare function badAbv(): NodeJS.ArrayBufferView
+  `)
+  write(join(dir, "dist/index.mjs"), `
+    class Pipeline {
+      constructor(opts) { this.opts = opts; this.format = "png" }
+      resize(width, height) { this.width = width; this.height = height; return this }
+      toFormat(format) { this.format = format; return this }
+      async toBuffer(opts) {
+        const data = Buffer.from([1, 2, 3, 4])
+        if (opts?.resolveWithObject) {
+          return {
+            data,
+            info: { format: this.format, width: this.width, height: this.height, channels: 4, size: data.length, premultiplied: false, extra: "drop" },
+          }
+        }
+        return data
+      }
+    }
+    export default function sharpLike(arg) { return new Pipeline(arg) }
+    export function bytesOrRecord(flag) { return flag ? new Uint8Array([9, 8]) : { n: 7, secret: true } }
+  `)
+  const sharp = call("sharp-like")
+  const create = (channels: number, background: Arg) => sharp("default", record({
+    create: record({ width: literal(64), height: literal(64), channels: literal(channels), background }),
+  }))
+  const pipeline = [
+    create(4, literal("rgba(154, 52, 18, 1)")),
+    { member: "resize", target: { tag: "result" as const, call: "call0" }, args: [literal(32), literal(32)] },
+    { member: "toFormat", target: { tag: "result" as const, call: "call1" }, args: [literal("webp")] },
+    { member: "toBuffer", target: { tag: "result" as const, call: "call2" }, args: [record({ resolveWithObject: literal(true) })] },
+    { member: "toBuffer", target: { tag: "result" as const, call: "call2" }, args: [] },
+    sharp("default", uint8array!),
+    sharp("bytesOrRecord", value("Boolean")),
+  ]
+  const { calls } = await env.accepted(pipeline)
+  assert.deepEqual(calls[3]!.result, {
+    tag: "promise",
+    value: {
+      tag: "record",
+      fields: [
+        ["data", { tag: "Uint8Array" }],
+        ["info", {
+          tag: "record",
+          fields: [
+            ["format", { tag: "String" }],
+            ["width", { tag: "Number" }],
+            ["height", { tag: "Number" }],
+            ["channels", { tag: "Number" }],
+            ["size", { tag: "Number" }],
+            ["premultiplied", { tag: "Boolean" }],
+            ["cropOffsetLeft", { tag: "nullable", value: { tag: "Number" } }],
+          ],
+        }],
+      ],
+    },
+  })
+  assert.deepEqual(calls[4]!.result, { tag: "promise", value: { tag: "Uint8Array" } })
+  assert.deepEqual(calls[6]!.result, {
+    tag: "union",
+    members: [{ tag: "Uint8Array" }, { tag: "record", fields: [["n", { tag: "Number" }]] }],
+  })
+  // Non-Uint8Array views remain opaque handles, never Uint8Array.
+  const handles = await env.accepted([sharp("badInt8"), sharp("badBuffer"), sharp("badView"), sharp("badAbv")])
+  assert.deepEqual(handles.calls.map(c => c.result), Array(4).fill({ tag: "Opaque" }))
+  // Invalid channel literal and unverified Record<string, any> background are rejected.
+  assert.deepEqual(await env.rejected([
+    create(5, literal("red")),
+    create(4, record({ r: literal(154), g: literal(52), b: literal(18), alpha: literal(1) })),
+  ]), ["default", "default"])
+  // Runtime check: data stays Buffer/Uint8Array, info is copied cleanly, union preserves Uint8Array.
+  const adapter = await env.load(pipeline)
+  const img = adapter.call0({ create: { width: 64, height: 64, channels: 4, background: "rgba(154, 52, 18, 1)" } })()
+  const resized = adapter.call1(img)(32)(32)()
+  const formatted = adapter.call2(resized)("webp")()
+  const resolved = await adapter.call3(formatted)({ resolveWithObject: true })()
+  assert.ok(resolved.data instanceof Uint8Array)
+  assert.deepEqual(resolved.info, { format: "webp", width: 32, height: 32, channels: 4, size: 4, premultiplied: false, cropOffsetLeft: undefined })
+  assert.ok((await adapter.call4(formatted)()) instanceof Uint8Array)
+  const u8 = adapter.call6(true)()
+  assert.ok(u8 instanceof Uint8Array)
+  assert.deepEqual([...u8], [9, 8])
+  assert.deepEqual(adapter.call6(false)(), { n: 7 })
+})
+
+test("node:crypto built-in functions check against @types/node and execute", async t => {
+  const env = project(t)
+  env.linkNodeTypes()
+  const crypto = call("node:crypto")
+  const pipeline = [
+    crypto("createHash", literal("sha256")),
+    { member: "update", target: { tag: "result" as const, call: "call0" }, args: [value("String")] },
+    { member: "digest", target: { tag: "result" as const, call: "call1" }, args: [literal("hex")] },
+    crypto("randomBytes", literal(32)),
+    { member: "toString", target: { tag: "result" as const, call: "call3" }, args: [literal("hex")] },
+    crypto("randomInt", literal(0), literal(1000000)),
+    crypto("timingSafeEqual", uint8array!, result("call3")),
+  ]
+  const { calls } = await env.accepted(pipeline)
+  assert.deepEqual(calls.map(c => c.result), [
+    { tag: "Opaque" },
+    { tag: "Opaque" },
+    { tag: "String" },
+    { tag: "Uint8Array" },
+    { tag: "String" },
+    { tag: "Number" },
+    { tag: "Boolean" },
+  ])
+  const adapter = await env.load(pipeline)
+  const hash = adapter.call0("sha256")()
+  adapter.call1(hash)("hello")()
+  assert.equal(adapter.call2(hash)("hex")(), "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824")
+  const buf = adapter.call3(32)()
+  assert.ok(buf instanceof Uint8Array)
+  assert.equal(adapter.call4(buf)("hex")().length, 64)
+  const n = adapter.call5(0)(1000000)()
+  assert.ok(n >= 0 && n < 1000000)
+  assert.equal(adapter.call6(new Uint8Array(buf))(buf)(), true)
 })
 
 test("arrays and settled values are copied both ways", async t => {

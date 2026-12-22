@@ -24,7 +24,9 @@ function typedArg(arg: Arg): string {
     case "items": return `[${arg.items.map(typedArg).join(", ")}]`
     // The item meets its declaration like a literal, but no tuple accepts this.
     case "array": return `isFinite(0) ? [] : [${typedArg(arg.item)}, ...(null! as never[])]`
+    case "nullable": return `isFinite(0) ? null : ${typedArg(arg.value)}`
     case "promise": return arg.value ? `Promise.resolve(${typedArg(arg.value)})` : "(null! as Promise<void>)"
+    case "uint8array": return "(null! as Uint8Array)"
     case "foreign": return "(null! as unknown)"
     case "result": case "effect": return `_${arg.call}`
     case "callback": {
@@ -55,10 +57,11 @@ export { $adapter${i} as ${binding} }
 // JavaScript evaluates these in source order, once per run of the effect.
 function runtimeArg(arg: Arg, path: string, results: ReadonlyMap<string, Type>): string {
   switch (arg.tag) {
-    case "value": case "literal": case "foreign": return path
+    case "value": case "literal": case "uint8array": case "foreign": return path
     case "record": return object(arg.fields.map(([name, field]) => [name, runtimeArg(field, `${path}[${JSON.stringify(name)}]`, results)]))
     case "items": return `[${arg.items.map((item, i) => runtimeArg(item, `${path}[${i}]`, results)).join(", ")}]`
     case "array": return copyItems(path, runtimeArg(arg.item, "v", results))
+    case "nullable": return copyNullable(path, runtimeArg(arg.value, "v", results))
     case "promise": return arg.value ? copySettled(path, runtimeArg(arg.value, "v", results)) : path
     case "result": return copy(results.get(arg.call)!, path)
     case "effect": return `${path}()`
@@ -70,21 +73,23 @@ function runtimeArg(arg: Arg, path: string, results: ReadonlyMap<string, Type>):
 }
 
 const copyItems = (array: string, item: string) => `Array.from(${array}${item === "v" ? "" : `, v => (${item})`})`
+const copyNullable = (value: string, inner: string) => inner === "v" ? value : `(v => v == null ? v : ${inner})(${value})`
 const copySettled = (promise: string, value: string) => value === "v" ? promise : `${promise}.then(v => (${value}))`
 
 // PureScript data is immutable. An array or record crosses the boundary as a
-// new object with its known fields, while an opaque or foreign value keeps its
-// identity.
+// new object with its known fields, while an opaque, binary or foreign value
+// keeps its identity.
 function copy(type: Type, value: string): string {
   switch (type.tag) {
     case "record": return `(v => (${object(type.fields.map(([name, field]) => [name, copy(field, `v[${JSON.stringify(name)}]`)]))}))(${value})`
     case "array": return copyItems(value, copy(type.item, "v"))
+    case "nullable": return copyNullable(value, copy(type.value, "v"))
     case "promise": return copySettled(value, copy(type.value, "v"))
     case "union": {
       const member = (tag: Type["tag"]) => copy(type.members.find(member => member.tag === tag) ?? { tag: "Opaque" }, "v")
       const [array, record, promise] = [member("array"), member("record"), member("promise")]
       return array === "v" && record === "v" && promise === "v" ? value
-        : `(v => Array.isArray(v) ? ${array} : typeof v?.then === "function" ? ${promise} : typeof v === "object" ? ${record} : v)(${value})`
+        : `(v => Array.isArray(v) ? ${array} : typeof v?.then === "function" ? ${promise} : typeof v === "object" && v !== null && !ArrayBuffer.isView(v) ? ${record} : v)(${value})`
     }
     // A void function may still return a value.
     case "Unit": return `void ${value}`
@@ -96,11 +101,13 @@ export async function check(project: NpmProject, directory: string, calls: Call[
   const specifiers = new Set(calls.flatMap(({ target }) => target.tag === "package" ? [target.specifier] : []))
   const resolving = resolveAtRuntime(directory, [...specifiers])
   const sources = calls.map(typedCall)
-  const { program, source, reads } = project.open(directory, sources.join(""))
+  const builtins = [...specifiers].some(specifier => specifier.startsWith("node:"))
+  const { program, source, reads } = project.open(directory, sources.join(""), builtins)
   let end = 0
   const ends = sources.map(text => end += text.length)
+  const firstBuiltin = Math.max(0, calls.findIndex(({ target }) => target.tag === "package" && target.specifier.startsWith("node:")))
   const errors: Failed["errors"] = ts.getPreEmitDiagnostics(program, source).map(diagnostic =>
-    ({ call: ends.findIndex(end => (diagnostic.start ?? 0) < end), message: messageOf(diagnostic) }))
+    ({ call: diagnostic.start === undefined ? firstBuiltin : ends.findIndex(end => diagnostic.start! < end), message: messageOf(diagnostic) }))
   if (errors.length) return { tag: "failed", errors }
 
   const checker = program.getTypeChecker()
@@ -134,7 +141,7 @@ export async function check(project: NpmProject, directory: string, calls: Call[
     })
     const type = checker.getTypeAtLocation(expression)
     const result = describe(type, checker) ?? (isHandle(type, checker) ? { tag: "Opaque" as const } : undefined)
-    if (!result) return fail(`Unsupported result type '${checker.typeToString(type)}'. Expected a primitive, an array or closed record of data, a promise, any, a union of two of these, or a library object`)
+    if (!result) return fail(`Unsupported result type '${checker.typeToString(type)}'. Expected a primitive, Uint8Array, nullable, array or closed record of data, promise, any, a union of two of these, or a library object`)
     results.set(calls[i]!.binding, result)
     checked.push({ result, callbacks })
   })
@@ -165,7 +172,10 @@ function isVerified(argument: ts.Expression, checker: ts.TypeChecker): boolean {
 // Whether any only meets any or unknown, in all data that the first type has.
 function agrees(actual: ts.Type, expected: ts.Type, checker: ts.TypeChecker): boolean {
   if (isForeign(actual) || isAny(expected)) return isForeign(actual) && isForeign(expected)
-  if (isForeign(expected) || !isObject(actual) || !describe(actual, checker)) return true
+  if (actual.isUnion()) return actual.types.every(part => agrees(part, expected, checker))
+  if (isForeign(expected) || !isObject(actual)) return true
+  const described = describe(actual, checker)
+  if (!described || described.tag === "Uint8Array") return true
   const candidates = expected.isUnion() ? expected.types.filter(type => checker.isTypeAssignableTo(actual, type)) : [expected]
   const both = (part: (type: ts.Type) => ts.Type | undefined) => (candidate: ts.Type) => {
     const [a, b] = [part(actual), part(candidate)]
@@ -207,6 +217,19 @@ const isObject = (type: ts.Type) =>
   !!(type.flags & (ts.TypeFlags.Object | ts.TypeFlags.NonPrimitive | ts.TypeFlags.Intersection))
 const isPromise = (type: ts.Type) => type.symbol?.name === "Promise"
 
+const uint8Arrays = new WeakMap<ts.TypeChecker, ts.Type | undefined>()
+function isUint8Array(type: ts.Type, checker: ts.TypeChecker): boolean {
+  if (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Never | ts.TypeFlags.Unknown)) return false
+  let target = uint8Arrays.get(checker)
+  if (!uint8Arrays.has(checker)) {
+    const symbol = checker.resolveName("Uint8Array", undefined, ts.SymbolFlags.Value, false)
+    const prototype = symbol && checker.getPropertyOfType(checker.getTypeOfSymbol(symbol), "prototype")
+    target = prototype && checker.getTypeOfSymbol(prototype)
+    uint8Arrays.set(checker, target)
+  }
+  return !!target && checker.isTypeAssignableTo(type, target)
+}
+
 // A copy would lose the behaviour or identity of these, so PureScript holds
 // the original. A union of objects cannot be told apart, so it stays whole.
 function isHandle(type: ts.Type, checker: ts.TypeChecker): boolean {
@@ -222,21 +245,14 @@ function hasBehaviour(type: ts.Type, checker: ts.TypeChecker): boolean {
 }
 
 // Members of a union in this order, so its PureScript type is stable.
-const alternatives: Type["tag"][] = ["String", "Number", "Boolean", "array", "record", "promise"]
+const alternatives: Type["tag"][] = ["String", "Number", "Boolean", "Uint8Array", "array", "record", "promise"]
 
 // Data in terms PureScript can represent. A JS number never becomes an Int.
 function describe(type: ts.Type, checker: ts.TypeChecker, seen: ts.Type[] = []): Type | undefined {
   const inner = (part: ts.Type) => describe(part, checker, [...seen, type])
-  if (seen.includes(type)) return undefined
-  if (isForeign(type)) return { tag: "Foreign" }
-  // Such as void | undefined.
-  const nothing = ts.TypeFlags.Void | ts.TypeFlags.Undefined
-  if (type.flags & nothing || type.isUnion() && type.types.every(part => part.flags & nothing)) return { tag: "Unit" }
-  const plain = primitive(type, checker)
-  if (plain) return { tag: plain }
-  if (type.isUnion()) {
+  const combine = (parts: ts.Type[]): Type | undefined => {
     const members: Type[] = []
-    for (const part of type.types) {
+    for (const part of parts) {
       const member = inner(part)
       if (!member || !alternatives.includes(member.tag)) return undefined
       if (!members.some(known => JSON.stringify(known) === JSON.stringify(member))) members.push(member)
@@ -246,11 +262,30 @@ function describe(type: ts.Type, checker: ts.TypeChecker, seen: ts.Type[] = []):
     if (!first || !second) return first
     return third || first.tag === second.tag ? undefined : { tag: "union", members: [first, second] }
   }
+  if (seen.includes(type)) return undefined
+  if (isForeign(type)) return { tag: "Foreign" }
+  // Such as void | undefined.
+  const nothing = ts.TypeFlags.Void | ts.TypeFlags.Undefined
+  if (type.flags & nothing || type.isUnion() && type.types.every(part => part.flags & nothing)) return { tag: "Unit" }
+  const plain = primitive(type, checker)
+  if (plain) return { tag: plain }
+  if (type.isUnion()) {
+    const nullish = ts.TypeFlags.Null | ts.TypeFlags.Undefined
+    const present = type.types.filter(part => !(part.flags & nullish))
+    if (present.length < type.types.length) {
+      if (!present.length) return undefined
+      const value = present.length === 1 ? inner(present[0]!) : combine(present)
+      if (!value || value.tag === "Unit" || value.tag === "Foreign" || value.tag === "nullable") return undefined
+      return { tag: "nullable", value }
+    }
+    return combine(type.types)
+  }
   if (!isObject(type)) return undefined
   if (checker.isArrayType(type)) {
     const item = inner(checker.getIndexTypeOfType(type, ts.IndexKind.Number)!)
     return item && { tag: "array", item }
   }
+  if (isUint8Array(type, checker)) return { tag: "Uint8Array" }
   const awaited = isPromise(type) && checker.getAwaitedType(type)
   if (awaited) {
     const value = inner(awaited)
@@ -260,8 +295,11 @@ function describe(type: ts.Type, checker: ts.TypeChecker, seen: ts.Type[] = []):
   if (!properties.length || hasBehaviour(type, checker) || checker.getIndexInfosOfType(type).length) return undefined
   const fields: [string, Type][] = []
   for (const property of properties) {
-    const field = property.flags & ts.SymbolFlags.Optional ? undefined : inner(checker.getTypeOfSymbol(property))
-    if (!field) return undefined
+    const raw = inner(checker.getTypeOfSymbol(property))
+    if (!raw) return undefined
+    const optional = !!(property.flags & ts.SymbolFlags.Optional)
+    const field = optional && raw.tag !== "nullable" && raw.tag !== "Foreign" && raw.tag !== "Unit"
+      ? { tag: "nullable" as const, value: raw } : raw
     fields.push([property.name, field])
   }
   return { tag: "record", fields }

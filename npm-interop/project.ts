@@ -25,11 +25,16 @@ export async function resolveAtRuntime(directory: string, specifiers: string[]):
 const packageRoot = (url: string) => /^.*\/node_modules\/(?:@[^/]+\/)?[^/]+/.exec(url)?.[0]
 
 // Node.js must load JavaScript of the installation TypeScript checked. A
-// separate @types package or another copy can disagree with it.
+// separate @types package or another copy can disagree with it, except for
+// Node.js built-in modules whose declarations live in @types/node.
 export function packageProblem(resolution: Resolution, types: string): string | undefined {
   if (resolution.tag === "missing") return `Node.js cannot resolve it: ${resolution.reason}`
   const { url } = resolution
-  if (packageRoot(url) !== packageRoot(pathToFileURL(types).href)) return `TypeScript checks ${types}, but Node.js loads ${url}`
+  const typesRoot = packageRoot(pathToFileURL(types).href)
+  if (url.startsWith("node:")) {
+    return typesRoot?.endsWith("/node_modules/@types/node") ? undefined : `TypeScript checks ${types}, not @types/node`
+  }
+  if (packageRoot(url) !== typesRoot) return `TypeScript checks ${types}, but Node.js loads ${url}`
   return url.startsWith("file:") && disk.fileExists(fileURLToPath(url)) ? undefined : `its JavaScript ${url} is missing`
 }
 
@@ -38,9 +43,12 @@ export class NpmProject {
 
   // A program for one generated module beside the emitted JavaScript.
   // Declarations keep their parse while their text is unchanged.
-  open(directory: string, text: string): { program: ts.Program, source: ts.SourceFile, reads: Inputs["reads"] } {
+  open(directory: string, text: string, builtins = false): { program: ts.Program, source: ts.SourceFile, reads: Inputs["reads"] } {
+    const compilerOptions = builtins ? { ...options, types: ["node"] } : options
     const file = join(directory, "__purs_npm.mts")
-    const source = ts.createSourceFile(file, text, ts.ScriptTarget.ES2022, true)
+    // Mark the virtual module as ESM so NodeNext picks "import" exports (.d.mts)
+    // to match Node.js at runtime rather than falling back to "require" (.d.cts).
+    const source = ts.createSourceFile(file, text, { languageVersion: ts.ScriptTarget.ES2022, impliedNodeFormat: ts.ModuleKind.ESNext }, true)
     const reads: Read[] = []
     const record = <T extends Read[2]>(kind: Read[0], read: (path: string) => T) => {
       const answers = new Map<string, T>()
@@ -56,7 +64,8 @@ export class NpmProject {
     const fileExists = record("fileExists", disk.fileExists)
     const readFile = record("readFile", disk.readFile)
     const host: ts.CompilerHost = {
-      ...ts.createCompilerHost(options),
+      ...ts.createCompilerHost(compilerOptions),
+      getCurrentDirectory: () => directory,
       fileExists: path => path === source.fileName || fileExists(path),
       readFile,
       directoryExists: record("directoryExists", disk.directoryExists),
@@ -73,7 +82,7 @@ export class NpmProject {
         return parsed
       },
     }
-    return { program: ts.createProgram([source.fileName], options, host), source, reads }
+    return { program: ts.createProgram([source.fileName], compilerOptions, host), source, reads }
   }
 }
 

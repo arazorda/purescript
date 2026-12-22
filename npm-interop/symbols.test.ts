@@ -77,3 +77,35 @@ test("omits callable declarations re-exported only as types", t => {
   `)
   assert.deepEqual(names(root), ["available"])
 })
+
+test("resolves default exports for ESM/CJS packages and symbols for node:crypto", t => {
+  const root = fixture(t)
+  const dual = path.join(root, "node_modules/dual")
+  write(path.join(dual, "package.json"), JSON.stringify({
+    name: "dual",
+    exports: {
+      ".": {
+        import: { types: "./index.d.mts", default: "./index.mjs" },
+        require: { types: "./index.d.cts", default: "./index.cjs" },
+      },
+    },
+  }))
+  write(path.join(dual, "index.d.mts"), "declare const run: (n: number) => string; export default run; export declare function helper(): void")
+  write(path.join(dual, "index.d.cts"), "export declare function cjsOnly(): void")
+  const cjs = path.join(root, "node_modules/cjs-fn")
+  write(path.join(cjs, "package.json"), JSON.stringify({ name: "cjs-fn", main: "./index.js", types: "./index.d.ts" }))
+  write(path.join(cjs, "index.d.ts"), "declare function fn(x: string): number; export = fn;")
+  const project = new NpmProject()
+  const out = path.join(root, "output/Main")
+  const dualRes = lookup(project, out, "dual", "")
+  assert.ok(dualRes.tag === "symbols", JSON.stringify(dualRes))
+  assert.deepEqual(dualRes.symbols.map(s => s.name), ["default", "helper"])
+  const cjsRes = lookup(project, out, "cjs-fn", "")
+  assert.ok(cjsRes.tag === "symbols", JSON.stringify(cjsRes))
+  assert.deepEqual(cjsRes.symbols.map(s => s.name), ["default"])
+  fs.mkdirSync(path.join(root, "node_modules/@types"), { recursive: true })
+  fs.symlinkSync(path.join(import.meta.dirname, "node_modules/@types/node"), path.join(root, "node_modules/@types/node"), "dir")
+  const cryptoRes = lookup(project, out, "node:crypto", "createH")
+  assert.ok(cryptoRes.tag === "symbols", JSON.stringify(cryptoRes))
+  assert.deepEqual(cryptoRes.symbols.map(s => s.name), ["createHash", "createHmac"])
+})

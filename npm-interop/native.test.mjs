@@ -623,3 +623,202 @@ use = value
   assert.match(error.filename, /Use\.purs$/)
   assert.equal(error.position.startLine, 5)
 })
+
+const arrayBufferTypes = `module Data.ArrayBuffer.Types where
+foreign import data ArrayView :: ArrayViewType -> Type
+data ArrayViewType
+foreign import data Uint8 :: ArrayViewType
+type Uint8Array = ArrayView Uint8
+`
+
+const nullableModule = `module Data.Nullable where
+foreign import data Nullable :: Type -> Type
+type role Nullable representational
+foreign import null :: forall a. Nullable a
+foreign import notNull :: forall a. a -> Nullable a
+`
+
+const nullableJs = `export const null_ = null;
+export { null_ as null };
+export const notNull = x => x;
+`
+
+test("sharp-style default export, Buffer/Uint8Array, literal unions and optional OutputInfo compile and run", async t => {
+  const { cwd, write, compile, load } = workspace(t)
+  mkdirSync(join(cwd, "node_modules/sharp-like/dist"), { recursive: true })
+  write("node_modules/sharp-like/package.json", JSON.stringify({
+    name: "sharp-like",
+    exports: {
+      ".": {
+        import: { types: "./dist/index.d.mts", default: "./dist/index.mjs" },
+        require: { types: "./dist/index.d.cts", default: "./dist/index.cjs" },
+      },
+    },
+  }))
+  write("node_modules/sharp-like/dist/index.d.cts", "declare function wrong(): bigint; export = wrong;")
+  write("node_modules/sharp-like/dist/index.cjs", "module.exports = () => 0n;")
+  write("node_modules/sharp-like/dist/index.d.mts", `
+    /// <reference types="node" />
+    export type Channels = 1 | 2 | 3 | 4
+    export type CreateChannels = 3 | 4
+    export interface FormatEnum { webp: string; png: string }
+    export interface OutputInfo {
+      format: keyof FormatEnum
+      width: number
+      height: number
+      channels: Channels
+      size: number
+      premultiplied: boolean
+      cropOffsetLeft?: number | undefined
+    }
+    export interface SharpLike {
+      resize(width: number, height: number): SharpLike
+      webp(): SharpLike
+      toBuffer(options?: { resolveWithObject: false }): Promise<Buffer<ArrayBuffer>>
+      toBuffer(options: { resolveWithObject: true }): Promise<{ data: Buffer<ArrayBuffer>; info: OutputInfo }>
+    }
+    declare function sharpLike(options: { create: { width: number; height: number; channels: CreateChannels; background: string } }): SharpLike
+    declare function sharpLike(input: Buffer | Uint8Array): SharpLike
+    export default sharpLike
+    export declare function echoNull(x: string | null): string | null
+  `)
+  write("node_modules/sharp-like/dist/index.mjs", `
+    class Pipeline {
+      constructor() { this.format = "png"; this.width = 0; this.height = 0 }
+      resize(w, h) { this.width = w; this.height = h; return this }
+      webp() { this.format = "webp"; return this }
+      async toBuffer(opts) {
+        const data = Buffer.from([10, 20, 30])
+        if (opts?.resolveWithObject) {
+          return { data, info: { format: this.format, width: this.width, height: this.height, channels: 4, size: data.length, premultiplied: false } }
+        }
+        return data
+      }
+    }
+    export default function sharpLike() { return new Pipeline() }
+    export const echoNull = x => x
+  `)
+  write("Data.ArrayBuffer.Types.purs", arrayBufferTypes)
+  write("Data.Nullable.purs", nullableModule)
+  write("Data.Nullable.js", nullableJs)
+  write("Image.purs", `module Image where
+import Prelude (bind)
+import Data.ArrayBuffer.Types (Uint8Array)
+import Data.Nullable (Nullable)
+import Effect (Effect)
+import JS.Npm (Promise)
+import npm "sharp-like" as Sharp
+
+type Info =
+  { format :: String
+  , width :: Number
+  , height :: Number
+  , channels :: Number
+  , size :: Number
+  , premultiplied :: Boolean
+  , cropOffsetLeft :: Nullable Number
+  }
+
+resizeWithInfo :: Effect (Promise { data :: Uint8Array, info :: Info })
+resizeWithInfo = do
+  img <- Sharp.default({ create: { width: 64, height: 64, channels: 4, background: "rgba(154, 52, 18, 1)" } })
+  resized <- img.resize(32, 32)
+  webp <- resized.webp()
+  webp.toBuffer({ resolveWithObject: true })
+
+resizeBuffer :: Uint8Array -> Effect (Promise Uint8Array)
+resizeBuffer bytes = do
+  img <- Sharp.default(bytes)
+  resized <- img.resize(16, 16)
+  resized.toBuffer()
+
+echo :: Nullable String -> Effect (Nullable String)
+echo s = Sharp.echoNull(s)
+`)
+  const files = ["Image.purs", "Data.ArrayBuffer.Types.purs", "Data.Nullable.purs", support]
+  assert.deepEqual(compile(files), [])
+  const api = await load("Image")
+  const { data, info } = await api.resizeWithInfo()
+  assert.ok(data instanceof Uint8Array)
+  assert.deepEqual([...data], [10, 20, 30])
+  assert.deepEqual(info, { format: "webp", width: 32, height: 32, channels: 4, size: 3, premultiplied: false, cropOffsetLeft: undefined })
+  const buf = await api.resizeBuffer(new Uint8Array([1, 2]))()
+  assert.ok(buf instanceof Uint8Array)
+  assert.equal(api.echo(null)(), null)
+  assert.equal(api.echo("ok")(), "ok")
+
+  // Invalid channel literal fails at compile time.
+  write("BadImage.purs", `module BadImage where
+import Effect (Effect)
+import npm "sharp-like" as Sharp
+bad = Sharp.default({ create: { width: 64, height: 64, channels: 5, background: "red" } })
+`)
+  const [err] = compile(["BadImage.purs", "Data.ArrayBuffer.Types.purs", "Data.Nullable.purs", support])
+  assert.equal(err.errorCode, "NpmImportError")
+})
+
+test("node:crypto functions compile and execute end-to-end", async t => {
+  const { write, compile, load } = workspace(t)
+  write("Data.ArrayBuffer.Types.purs", arrayBufferTypes)
+  write("Crypto.purs", `module Crypto where
+import Prelude (bind)
+import Data.ArrayBuffer.Types (Uint8Array)
+import Effect (Effect)
+import npm "node:crypto" as Crypto
+
+foreign import randomInt from "node:crypto" :: Int -> Int -> Effect Number
+foreign import timingSafeEqual from "node:crypto" :: Uint8Array -> Uint8Array -> Effect Boolean
+
+sha256Hex :: String -> Effect String
+sha256Hex text = do
+  hash <- Crypto.createHash("sha256")
+  _ <- hash.update(text)
+  hash.digest("hex")
+
+sha256Bytes :: Uint8Array -> Effect String
+sha256Bytes bytes = do
+  hash <- Crypto.createHash("sha256")
+  _ <- hash.update(bytes)
+  hash.digest("hex")
+
+randomHex :: Effect String
+randomHex = do
+  buf <- Crypto.randomBytes(32)
+  buf.toString("hex")
+
+equalStrings :: String -> String -> Effect Boolean
+equalStrings a b = do
+  ha <- Crypto.createHash("sha256")
+  _ <- ha.update(a)
+  da <- ha.digest()
+  hb <- Crypto.createHash("sha256")
+  _ <- hb.update(b)
+  db <- hb.digest()
+  Crypto.timingSafeEqual(da, db)
+`)
+  assert.deepEqual(compile(["Crypto.purs", "Data.ArrayBuffer.Types.purs"]), [])
+  const api = await load("Crypto")
+  assert.equal(api.sha256Hex("hello")(), "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824")
+  assert.equal(api.sha256Bytes(new TextEncoder().encode("hello"))(), "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824")
+  assert.equal(api.randomHex().length, 64)
+  const n = api.randomInt(0)(1000000)()
+  assert.ok(n >= 0 && n < 1000000)
+  assert.equal(api.equalStrings("secret")("secret")(), true)
+  assert.equal(api.equalStrings("secret")("other")(), false)
+  assert.equal(api.timingSafeEqual(new Uint8Array([1, 2]))(new Uint8Array([1, 2]))(), true)
+})
+
+test("purs graph accepts --npm-worker", t => {
+  const { cwd, write } = workspace(t)
+  write("UsesNpm.purs", `module UsesNpm where
+import Effect (Effect)
+import npm "nanoid" as Id
+make :: Effect String
+make = Id.nanoid(6)
+`)
+  const run = spawnSync(purs, ["graph", "--npm-worker", worker, "UsesNpm.purs", ...dependencies],
+    { cwd, encoding: "utf8", timeout: 30000 })
+  assert.equal(run.status, 0, run.stderr)
+  const graph = JSON.parse(run.stdout)
+  assert.deepEqual(graph.UsesNpm.depends, ["Effect"])
+})
