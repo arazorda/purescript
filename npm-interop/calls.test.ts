@@ -15,7 +15,7 @@ function write(path: string, text: string) {
 
 const call = (specifier: string) => (member: string, ...args: Arg[]): Omit<Call, "binding"> =>
   ({ member, target: { tag: "package", specifier }, args })
-const [data, counter, hooks] = [call("fixture"), call("counter"), call("hooks")]
+const [data, counter, hooks, lists] = [call("fixture"), call("counter"), call("hooks"), call("lists")]
 
 function project(t: TestContext) {
   const root = mkdtempSync(join(tmpdir(), "purs-npm-calls-"))
@@ -87,6 +87,44 @@ function project(t: TestContext) {
     export declare function untyped(f: any): number
     export declare function free<T>(f: (x: T) => T): T
   `)
+  pkg("lists", `
+    export declare function join(items: string[]): string
+    export declare function split(text: string): readonly string[]
+    export declare function rows(): { id: number; tags: string[] }[]
+    export declare function change(rows: { id: number; tags: string[] }[]): number
+    export declare function either(flag: boolean): string | string[]
+    export declare function pair(items: [string, string]): string
+    export declare function some(items: [string, ...string[]]): string
+    export declare function options(items: { mode: "a" | "b"; size?: number }[]): string
+    export declare function loose(items: any[]): number
+    export declare function batch(items: (string | { sql: string; args?: any[] | Record<string, any> })[], mode?: string): Promise<any>
+    export declare function same<T>(items: T[]): T[]
+    export declare function tuple(): [string, number]
+    export declare function maybe(): (string | undefined)[]
+    export declare function vague(): any
+    export declare function unknown(): unknown
+    export declare function anys(): any[]
+    export declare function bag(): { value: any }
+    export declare function named(x: { value: string }): string
+    export declare const anything: any
+    export declare function wait(work: Promise<unknown>): void | undefined
+    export declare function waitText(work: Promise<string>): void
+    export declare function waitRow(work: Promise<{ tags: string[] }>): Promise<number>
+    export declare function waitAny(work: Promise<any>): void
+    export declare function take(value: unknown): string
+    export declare function text(value: string): string
+    export declare function open(values: Record<string, any>): string
+  `, `
+    export const join = items => items.join()
+    export const split = text => text.split("")
+    const kept = [{ id: 1, tags: ["a"], secret: true }]
+    export const rows = () => kept
+    export const change = rows => { rows[0].tags.push("changed"); rows.pop(); return kept.length + kept[0].tags.length }
+    export const either = flag => flag ? "text" : ["list"]
+    export const batch = async (items, mode) => ({ items, mode })
+    export const wait = work => { work.catch(() => {}); return "ignored" }
+    export const waitRow = async work => (await work).tags.push("changed")
+  `)
   const output = join(root, "output", "Main")
   const npm = new NpmProject()
   const run = (calls: Omit<Call, "binding">[]) => check(npm, output, calls.map((call, i) => ({ binding: `call${i}`, ...call })))
@@ -112,6 +150,11 @@ function project(t: TestContext) {
 
 const value = (type: Primitive): Arg => ({ tag: "value", type })
 const literal = (value: boolean | string | number): Arg => ({ tag: "literal", value })
+const [foreign, nothing]: Arg[] = [{ tag: "foreign" }, { tag: "promise", value: null }]
+const items = (...items: Arg[]): Arg => ({ tag: "items", items })
+const array = (item: Arg): Arg => ({ tag: "array", item })
+const promise = (value: Arg): Arg => ({ tag: "promise", value })
+const result = (call: string): Arg => ({ tag: "result", call })
 const record = (fields: Record<string, Arg>): Arg => ({ tag: "record", fields: Object.entries(fields) })
 
 test("normalizes results with plain values before promises", async t => {
@@ -134,15 +177,12 @@ test("normalizes results with plain values before promises", async t => {
   ])
 })
 
-test("rejects any, unknown and results PureScript cannot represent", async t => {
+test("rejects what meets any and results PureScript cannot represent", async t => {
   const calls = [
     data("many", value("Boolean")),
     data("maybe"),
     data("loose", value("Int")),
     data("bag", record({ anything: literal(1) })),
-    data("free"),
-    data("vague"),
-    data("hidden"),
     data("big"),
     data("recursive"),
   ]
@@ -226,4 +266,120 @@ test("a promise from another realm keeps its branch and copies its resolved reco
 test("an ambient declaration cannot supply a missing runtime package", async t => {
   const { accepted } = project(t)
   await assert.rejects(accepted([data("scale", value("Int")), call("phantom")("read")]), /phantom.*cannot resolve/i)
+})
+
+test("arrays keep the type of their items, and any becomes foreign", async t => {
+  const { calls } = await project(t).accepted([
+    lists("split", value("String")),
+    lists("rows"),
+    lists("either", value("Boolean")),
+    lists("same", array(value("Int"))),
+    lists("same", array(foreign!)),
+    lists("vague"),
+    lists("unknown"),
+    lists("anys"),
+    lists("bag"),
+    data("hidden"),
+    lists("wait", nothing!),
+  ])
+  const [string, number, any] = [{ tag: "String" }, { tag: "Number" }, { tag: "Foreign" }]
+  const arrayOf = (item: object) => ({ tag: "array", item })
+  assert.deepEqual(calls.map(call => call.result), [
+    arrayOf(string),
+    arrayOf({ tag: "record", fields: [["id", number], ["tags", arrayOf(string)]] }),
+    { tag: "union", members: [string, arrayOf(string)] },
+    arrayOf(number),
+    arrayOf(any),
+    any,
+    any,
+    arrayOf(any),
+    { tag: "record", fields: [["value", any]] },
+    { tag: "promise", value: any },
+    { tag: "Unit" },
+  ])
+})
+
+test("an array fits only where its length and its items do", async t => {
+  const { accepted, rejected } = project(t)
+  const statement = (args: Arg) => record({ sql: value("String"), args })
+  await accepted([
+    lists("join", array(value("String"))),
+    lists("join", items()),
+    lists("pair", items(value("String"), literal("b"))),
+    lists("some", items(literal("a"))),
+    lists("options", items(record({ mode: literal("a") }), record({ mode: literal("b"), size: value("Int") }))),
+    lists("options", array(record({ mode: literal("a") }))),
+    lists("batch", array(statement(array(foreign!))), literal("write")),
+    lists("batch", items(statement(items()), literal("select 1"), statement(items(foreign!))), literal("write")),
+    lists("loose", array(foreign!)),
+  ])
+  const invalid = [
+    lists("join", array(value("Int"))),
+    lists("join", items(value("String"), literal(1))),
+    // Nobody knows how many there are.
+    lists("pair", array(value("String"))),
+    lists("some", array(value("String"))),
+    lists("pair", items(value("String"))),
+    lists("some", items()),
+    lists("options", array(record({ mode: literal("a"), sizes: literal(1) }))),
+    lists("options", array(record({ mode: value("String") }))),
+    // Only a foreign value can meet any.
+    lists("loose", array(value("String"))),
+    lists("loose", items(literal(1))),
+    lists("batch", array(statement(array(value("String"))))),
+    lists("join", array(foreign!)),
+    lists("text", foreign!),
+    lists("tuple"),
+    lists("maybe"),
+  ]
+  assert.deepEqual(await rejected(invalid), invalid.map(call => call.member).filter(member => member !== "tuple" && member !== "maybe"))
+})
+
+test("an any that a call returned meets nothing but any and unknown", async t => {
+  const { accepted, rejected } = project(t)
+  await accepted([
+    lists("vague"), lists("take", result("call0")), lists("anys"), lists("loose", result("call2")),
+    data("hidden"), lists("wait", result("call4")), lists("waitAny", result("call4")),
+    lists("bag"), lists("open", result("call7")),
+    lists("same", items(literal("a"))), lists("join", result("call9")),
+  ])
+  const after = async (first: Omit<Call, "binding">, ...then: Omit<Call, "binding">[]) => {
+    for (const call of then) await assert.rejects(accepted([first, call]), /any/, call.member)
+  }
+  const method = (member: string): Omit<Call, "binding"> => ({ member, target: { tag: "result", call: "call0" }, args: [] })
+  await after(lists("vague"), lists("text", result("call0")), lists("join", result("call0")), lists("text", { tag: "effect", call: "call0" }),
+    lists("join", items(result("call0"))), method("anything"))
+  await after(lists("anys"), lists("join", result("call0")))
+  await after(data("hidden"), lists("waitText", result("call0")))
+  await after(lists("bag"), lists("named", result("call0")), method("value"))
+  await after(lists("split", literal("ab")), lists("loose", result("call0")))
+  assert.deepEqual(await rejected([lists("anything"), lists("waitAny", promise(value("String")))]), ["anything", "waitAny"])
+})
+
+test("arrays and settled values are copied both ways", async t => {
+  const adapter = await project(t).load([
+    lists("rows"),
+    lists("change", array(record({ id: value("Number"), tags: array(value("String")) }))),
+    lists("either", value("Boolean")),
+    lists("batch", array(record({ sql: value("String"), args: array(foreign!) })), literal("write")),
+    lists("wait", nothing!),
+    lists("waitRow", promise(record({ tags: array(value("String")) }))),
+    lists("join", items(value("String"), value("String"))),
+  ])
+  const rows = adapter.call0()
+  assert.deepEqual(rows, [{ id: 1, tags: ["a"] }])
+  assert.equal(adapter.call1(rows)(), 2)
+  assert.deepEqual(rows, [{ id: 1, tags: ["a"] }])
+  assert.deepEqual(adapter.call0(), rows)
+  assert.equal(adapter.call2(true)(), "text")
+  assert.deepEqual(adapter.call2(false)(), ["list"])
+  const arg = new Date(0)
+  const { items: sent, mode } = await adapter.call3([{ sql: "a", args: [1, arg] }])("write")()
+  assert.deepEqual([sent[0].sql, mode], ["a", "write"])
+  assert.equal(sent[0].args[1], arg)
+  assert.equal(adapter.call4(Promise.resolve())(), undefined)
+  const tags = ["a"]
+  assert.equal(await adapter.call5(Promise.resolve({ tags }))(), 2)
+  assert.deepEqual(tags, ["a"])
+  assert.equal(adapter.call6(["x", "y"])(), "x,y")
 })

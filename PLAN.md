@@ -23,17 +23,36 @@ The [IDE tests](npm-interop/ide.test.mjs) start the fork on temporary loopback p
 
 The [Spago example](npm-interop/spago-example/src/Token.purs) creates a nanoid and validates it with Zod. The [workspace](npm-interop/spago-example/spago.yaml) pins Effect and Prelude.
 
-In your project, install the npm packages and compile your sources with the fork. Include the [support module](npm-interop/support/JS/Npm.purs) for promises and unions. Its two opaque types have nominal roles and preserve the JavaScript value unchanged. A module with direct calls must import `Effect` and, for results that need them, `JS.Npm`. Otherwise the call reports an unknown type.
+In your project, install the npm packages and compile your sources with the fork. Include the [support module](npm-interop/support/JS/Npm.purs) for promises and unions. Its two opaque types have nominal roles and preserve the JavaScript value unchanged. A module with direct calls must import `Effect` and, for results that need them, `JS.Npm`. Otherwise the call reports an unknown type. The same goes for `Foreign` of the `foreign` package, where a library says `any` or `unknown`.
 
 ```sh
 purs compile 'src/**/*.purs' '.spago/p/*/src/**/*.purs' /absolute/path/to/npm-interop/support/JS/Npm.purs --npm-worker /absolute/path/to/npm-interop/worker.ts
 ```
 
-The flag names a script the compiler executes with Node. Use a trusted worker. Resolution starts in the emitted module's directory, so the output must be able to resolve the intended package. The [worker](npm-interop/worker.ts) uses TypeScript 5.9.3 with strict NodeNext checking. An explicit foreign import takes primitives or closed records and returns an `Effect` of primitives, closed records, promises or unions.
+The flag names a script the compiler executes with Node. Use a trusted worker. Resolution starts in the emitted module's directory, so the output must be able to resolve the intended package. The [worker](npm-interop/worker.ts) uses TypeScript 5.9.3 with strict NodeNext checking. An explicit foreign import takes primitives, `Foreign`, and arrays, closed records and promises of these. It returns an `Effect` of the same or of unions.
 
 The CLI stores each successful npm check next to the generated code in `<output>/<Module>/npm.json`. Delete the file to force a check. Only reuse output from a trusted build, since a writer with access to it can change the code you run.
 
 For Spago, run `spago build --purs-args "--npm-worker=/absolute/path/to/worker.ts"`. Use the same worker and output directory for `purs ide server`.
+
+Setting `backend` in `spago.yaml` asks the compiler for CoreFn only, which leaves out the generated adapters. Build without it, then run the backend.
+
+## Arrays, promises and any
+
+```purescript
+import npm "@tursodatabase/serverless" as Turso
+
+send :: String -> Array { sql :: String, args :: Array Foreign } -> Effect (Promise Foreign)
+send url statements = do
+  db <- Turso.connect({ url })
+  db.batch(statements, "immediate")
+```
+
+- An array literal has a known length, so it can also meet a tuple. Any other array cannot, nor a type that needs at least one item.
+- A library's `any` or `unknown` becomes `Foreign`. In the other direction only a `Foreign` meets `any`, because TypeScript would let everything through. Use `unsafeToForeign` to say so.
+- A result that contains `any` only goes back to npm where `any` or `unknown` is expected, and a function or method that is itself `any` cannot be called.
+- Arrays are copied like records, also in what a promise settles with.
+- A `Promise` can be passed on, for example to `waitUntil` of `@vercel/functions`. It is the same JavaScript value as the `Promise` of `aff-promise`.
 
 ## Lazy imports
 
@@ -61,8 +80,8 @@ rsync -a --include='*/' --include='foreign*.js' --exclude='*' output/ output-es/
 ## Milestones
 
 1. **Checked imports.** `foreign import nanoid from "nanoid" :: Int -> Effect String` checks a named ESM export. [Code generation](src/Language/PureScript/Make/Actions.hs) combines delayed adapters and ordinary handwritten FFI. A JavaScript number can accept an `Int` argument but cannot guarantee an `Int` result.
-2. **Direct calls.** [Lowering](src/Language/PureScript/Make/Npm.hs) introduces private bindings. PureScript first infers arguments, including literals and closed records. [TypeScript](npm-interop/checker.ts) resolves overloads in one batch without seeing the expected result. [The compiler](src/Language/PureScript/Make.hs) then checks the module with the inferred signatures. Annotate unconstrained inputs. Modules without direct calls need only one pass.
-3. **Methods and opaque values.** An earlier call can supply a receiver, a bound value or a nested effect. The adapter preserves `this`, runs nested effects once in source order and copies closed records recursively. A schema has a private type tied to its call site and cannot appear in exports. Use a simple `<-` binding for methods. Arbitrary aliases, open or optional records, nested opaque results and unions of two promises remain unsupported.
+2. **Direct calls.** [Lowering](src/Language/PureScript/Make/Npm.hs) introduces private bindings. PureScript first infers arguments, including literals, arrays and closed records. [TypeScript](npm-interop/checker.ts) resolves overloads in one batch without seeing the expected result. [The compiler](src/Language/PureScript/Make.hs) then checks the module with the inferred signatures. Annotate unconstrained inputs. Modules without direct calls need only one pass.
+3. **Methods and opaque values.** An earlier call can supply a receiver, a bound value or a nested effect. The adapter preserves `this`, runs nested effects once in source order and copies arrays and closed records recursively. A schema has a private type tied to its call site and cannot appear in exports. Use a simple `<-` binding for methods. Arbitrary aliases, open or optional records, nested opaque results and unions of two promises remain unsupported.
 4. **Callbacks and effects.** Pass a callback directly to an import or method. Its inputs are primitive, with `Unit` for a nullary callback. The compiler checks the body against the library's parameter types. The adapter runs a returned effect once per invocation and discards `void` results. [JS.Npm.Async](npm-interop/support/JS/Npm/Async.purs) provides `attempt` for throws and `observe` for throws, rejection, success or cancellation. Cancellation stops delivery. Use `onCancel` to abort the underlying work. A [lazy worker](src/Language/PureScript/Make/NpmSession.hs) serves one build or IDE session. It reuses parsed declarations and checks that Node and TypeScript resolve the same installed package.
 5. **Editor and builds.** [IDE queries](npm-interop/IDE.md) expose package exports through `complete` and `type`. Keep npm imports last when using the import editor. An unsaved rebuild checks the buffer without updating build output. The [Spago example](npm-interop/spago-example) exercises real packages. The [benchmark](npm-interop/BENCHMARK.md) times seven builds, including a breaking dependency edit.
 6. **Incremental checks.** The CLI recomputes the request and reuses only [successful batches](npm-interop/cache.ts). A hit requires matching toolchain, output location, file contents, resolution lookups, symlinks and runtime package identity. PureScript still checks dependents. [Native](npm-interop/native.test.mjs) and [project tests](npm-interop/project.test.ts) cover declaration edits with unchanged timestamps. The IDE keeps its cache in memory.

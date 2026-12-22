@@ -422,6 +422,104 @@ saved = Lib.saved()
   assert.deepEqual(events.slice(2), [["reject", "async"], ["success", "ok"]])
 })
 
+test("statements, rows and promises of PureScript go through a database that is typed as any", async t => {
+  const { cwd, write, compile, load } = workspace(t)
+  mkdirSync(join(cwd, "node_modules/database"), { recursive: true })
+  write("node_modules/database/package.json", JSON.stringify({ name: "database", type: "module", types: "./index.d.ts", main: "./index.js" }))
+  write("node_modules/database/index.d.ts", `
+    declare class Connection {
+      private url
+      batch(statements: (string | { sql: string; args?: any[] | Record<string, any> })[], mode?: "write" | "read"): Promise<any>
+      tables(): Promise<string[]>
+    }
+    export function connect(config: { url: string; authToken?: string }): Connection
+    export const waitUntil: (work: Promise<unknown>) => void | undefined
+    export function refresh(tag: string | string[]): Promise<void>
+    export function waited(): number
+  `)
+  write("node_modules/database/index.js", `
+    let count = 0
+    class Connection {
+      constructor(url) { this.url = url }
+      async batch(statements, mode) { return { url: this.url, statements, mode } }
+      async tables() { return ["items", "orders"] }
+    }
+    export const connect = ({ url }) => new Connection(url)
+    export const waitUntil = work => { work.then(() => { count++ }) }
+    export const refresh = async tag => tag
+    export const waited = () => count
+  `)
+  // The one of the package has the same name and kind.
+  write("Foreign.purs", "module Foreign where\nforeign import data Foreign :: Type\n")
+  const header = `import Prelude (Unit, bind)
+import Effect (Effect)
+import Foreign (Foreign)
+import JS.Npm (Promise)
+import npm "database" as Database
+`
+  write("Batches.purs", `module Batches where
+${header}
+foreign import refresh from "database" :: Array String -> Effect (Promise Unit)
+
+type Statement = { sql :: String, args :: Array Foreign }
+
+run :: String -> Array Statement -> Effect (Promise Foreign)
+run url statements = do
+  db <- Database.connect({ url })
+  db.batch(statements, "write")
+
+sell :: Foreign -> Effect (Promise Foreign)
+sell id = do
+  db <- Database.connect({ url: "shop" })
+  db.batch([ { sql: "insert into orders values (?)", args: [ id ] }, { sql: "update items set stock = stock - 1", args: [] } ], "write")
+
+tables :: Effect (Promise (Array String))
+tables = do
+  db <- Database.connect({ url: "shop" })
+  db.tables()
+
+later :: forall a. Promise Unit -> a -> Effect Unit
+later work _ = Database.waitUntil(work)
+
+laterRows :: Promise (Array Foreign) -> Effect Unit
+laterRows work = Database.waitUntil(work)
+
+waited :: Effect Number
+waited = Database.waited()
+`)
+  const files = name => [name, "Foreign.purs", support]
+  assert.deepEqual(compile(files("Batches.purs")), [])
+  const api = await load("Batches")
+  assert.deepEqual(await api.run("here")([{ sql: "select ?", args: [1] }])(),
+    { url: "here", statements: [{ sql: "select ?", args: [1] }], mode: "write" })
+  assert.deepEqual((await api.sell(7)()).statements,
+    [{ sql: "insert into orders values (?)", args: [7] }, { sql: "update items set stock = stock - 1", args: [] }])
+  assert.deepEqual(await api.tables(), ["items", "orders"])
+  assert.equal(await api.refresh(["a", "b"])(), undefined)
+  assert.equal(api.later(Promise.resolve())(1)(), undefined)
+  api.laterRows(Promise.resolve([1]))()
+  await new Promise(setImmediate)
+  assert.equal(api.waited(), 2)
+
+  const failure = body => {
+    write("Wrong.purs", `module Wrong where\n${header}${body}\n`)
+    return compile(files("Wrong.purs")).map(({ errorCode, position }) => [errorCode, position.startLine])
+  }
+  // An argument that only any would accept, a mode that doesn't exist, and rows taken for text.
+  assert.deepEqual(failure(`run :: Array { sql :: String, args :: Array String } -> Effect (Promise Foreign)
+run statements = do
+  db <- Database.connect({ url: "" })
+  db.batch(statements, "write")`), [["NpmImportError", 10]])
+  assert.deepEqual(failure(`run :: Effect (Promise Foreign)
+run = do
+  db <- Database.connect({ url: "" })
+  db.batch([], "writes")`), [["NpmImportError", 10]])
+  assert.deepEqual(failure(`run :: Effect (Promise (Array String))
+run = do
+  db <- Database.connect({ url: "" })
+  db.batch([], "write")`).map(([code]) => code), ["TypesDoNotUnify"])
+})
+
 test("one lazy worker serves concurrent explicit and inferred modules per compiler process", async t => {
   const ws = workspace(t)
   const wrapper = join(ws.cwd, "trace.mjs")

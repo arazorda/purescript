@@ -30,7 +30,7 @@ import Data.Set qualified as S
 import Data.Text (Text)
 import Data.Text qualified as T
 import Language.PureScript.AST
-import Language.PureScript.Environment (function, kindType, tyBoolean, tyFunction, tyInt, tyNumber, tyRecord, tyString)
+import Language.PureScript.Environment (function, kindType, tyArray, tyBoolean, tyFunction, tyInt, tyNumber, tyRecord, tyString)
 import Language.PureScript.Errors (ErrorMessage(..), MultipleErrors, SimpleErrorMessage(..), errorMessage', onErrorMessages, parU)
 import Language.PureScript.Label (Label(..))
 import Language.PureScript.Linter.Imports (UsedImports)
@@ -76,6 +76,8 @@ instance A.FromJSON CheckedCall where
 resultType :: Text -> A.Object -> Aeson.Parser SourceType
 resultType tag o = case tag of
   "Unit" -> pure unitType
+  "Foreign" -> pure foreignType
+  "array" -> srcTypeApp tyArray <$> (o .: "item" >>= nested)
   "promise" -> srcTypeApp promiseType <$> (o .: "value" >>= nested)
   "union" -> do
     (a, b) <- o .: "members"
@@ -93,11 +95,12 @@ named name = maybe (fail $ "unknown type " <> T.unpack name) pure $ lookup name 
 primitives :: [(SourceType, Text)]
 primitives = [(tyInt, "Int"), (tyNumber, "Number"), (tyString, "String"), (tyBoolean, "Boolean")]
 
-unitType, effectType, promiseType, unionType :: SourceType
+unitType, effectType, promiseType, unionType, foreignType :: SourceType
 unitType = typeFrom "Data.Unit" "Unit"
 effectType = typeFrom "Effect" "Effect"
 promiseType = typeFrom "JS.Npm" "Promise"
 unionType = typeFrom "JS.Npm" "JSUnion"
+foreignType = typeFrom "Foreign" "Foreign"
 
 typeFrom :: Text -> Text -> SourceType
 typeFrom mn = srcTypeConstructor . Qualified (ByModuleName (ModuleName mn)) . ProperName
@@ -217,7 +220,7 @@ supportImports :: [Declaration] -> UsedImports
 supportImports decls = M.fromListWith (<>)
   [ (origin, [Qualified (maybe ByNullSourcePos ByModuleName alias) (TyName name)])
   | ImportDeclaration _ origin _ alias <- decls
-  , TypeConstructor _ (Qualified (ByModuleName from) name) <- [effectType, promiseType, unionType]
+  , TypeConstructor _ (Qualified (ByModuleName from) name) <- [effectType, promiseType, unionType, foreignType]
   , origin == from
   ]
 
@@ -325,6 +328,7 @@ argument reference expr = case strip expr of
     (_, Literal _ (NumericLiteral n)) -> either literal literal n
     (_, Literal _ (StringLiteral s)) | Just text <- decodeString s -> literal text
     (_, Literal _ (ObjectLiteral fields)) -> record fields value
+    (_, Literal _ (ArrayLiteral items)) -> (\described -> tagged "items" ["items" .= described]) <$> traverse value items
     (ty, _) -> maybe (Left "The type of this argument is unknown. Annotate it.") dataType ty
 
   literal :: A.ToJSON a => a -> Either Text A.Value
@@ -338,10 +342,14 @@ record fields describe = (\described -> tagged "record" ["fields" .= described])
 dataType :: SourceType -> Either Text A.Value
 dataType ty
   | Just name <- lookup ty primitives = pure $ tagged "value" ["type" .= name]
+  | ty == foreignType = pure $ tagged "foreign" []
+  | TypeApp _ array item <- ty, array == tyArray = (\described -> tagged "array" ["item" .= described]) <$> dataType item
+  | TypeApp _ promise settled <- ty, promise == promiseType =
+      (\described -> tagged "promise" ["value" .= described]) <$> if settled == unitType then pure A.Null else dataType settled
   | TypeApp _ rec row <- ty, rec == tyRecord, (items, rest) <- rowToList row, isREmpty rest =
       record [(runLabel i.rowListLabel, i.rowListType) | i <- items] dataType
   | otherwise = Left $ "Unsupported argument type " <> pretty ty
-      <> ". Use Int, Number, String, Boolean or a closed record of these. If the type is not determined, annotate the argument, such as (input :: String)."
+      <> ". Use Int, Number, String, Boolean, Foreign, or an array, closed record or promise of these. If the type is not determined, annotate the argument, such as (input :: String)."
 
 -- | An input without a type gets the one the library passes. The result may be
 -- such an input, as in @\\x -> x@.
