@@ -90,7 +90,7 @@ rebuildModuleWithIndex
   -> Module
   -> Maybe (Int, Int)
   -> m ExternsFile
-rebuildModuleWithIndex MakeActions{..} exEnv externs m@(Module _ _ moduleName _ _) moduleIndex = do
+rebuildModuleWithIndex MakeActions{..} exEnv externs m@(Module (SourceSpan fileName _ _) _ moduleName _ _) moduleIndex = do
   progress $ CompilingModule moduleName moduleIndex
   (withoutCalls, npmCalls) <- lowerCalls m
   let env = foldl' (flip applyExternsFileToEnvironment) initEnvironment externs
@@ -106,7 +106,8 @@ rebuildModuleWithIndex MakeActions{..} exEnv externs m@(Module _ _ moduleName _ 
           runStateT (typeCheckModule modulesExports modl) $ emptyCheckState env
         inferArguments = censor (const mempty) . fmap fst . typeCheck
     (loaded, lazyJs, lazyUses) <- resolveLazyImports modulesExports env lazyValues desugared
-    (resolved, npmJs, npmTypes) <- resolveNpm inferArguments (lift . checkNpm moduleName) npmCalls loaded
+    let sourceFile = if null fileName then Nothing else Just fileName
+    (resolved, npmJs, npmTypes) <- resolveNpm inferArguments (lift . checkNpm moduleName sourceFile) npmCalls loaded
     (checked, CheckState{..}) <- typeCheck resolved
     let usedImports' = foldl' (flip $ \(fromModuleName, newtypeCtorName) ->
           M.alter (Just . (fmap DctorName newtypeCtorName :) . fold) fromModuleName) (M.unionsWith (<>) [lazyUses, npmTypes, usedImports]) checkConstructorImportsForCoercible

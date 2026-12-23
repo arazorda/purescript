@@ -58,7 +58,7 @@ import Paths_purescript qualified as Paths
 import SourceMap (generate)
 import SourceMap.Types (Mapping(..), Pos(..), SourceMapping(..))
 import System.Directory (getCurrentDirectory, makeAbsolute)
-import System.FilePath ((</>), makeRelative, splitPath, normalise, splitDirectories)
+import System.FilePath ((</>), makeRelative, splitPath, normalise, splitDirectories, takeDirectory)
 import System.FilePath.Posix qualified as Posix
 import System.IO (stderr)
 
@@ -117,7 +117,7 @@ data MakeActions m = MakeActions
   -- path for the file.
   , codegen :: CF.Module CF.Ann -> Docs.Module -> ExternsFile -> SupplyT m ()
   -- ^ Run the code generator for the module and write any required output files.
-  , checkNpm :: ModuleName -> [Value] -> m (Either T.Text NpmReply)
+  , checkNpm :: ModuleName -> Maybe FilePath -> [Value] -> m (Either T.Text NpmReply)
   -- ^ Check the npm imports and calls of a module.
   , ffiCodegen :: Maybe T.Text -> CF.Module CF.Ann -> m ()
   -- ^ Check ffi and print it in the output directory, along with the generated
@@ -277,8 +277,8 @@ buildMakeActions outputDir filePathMap foreigns usePrefix =
     when (S.member Docs codegenTargets) $ do
       lift $ writeJSONFile (outputFilename mn "docs.json") docs
 
-  checkNpm :: ModuleName -> [Value] -> Make (Either T.Text NpmReply)
-  checkNpm _ _ = pure $ Left "Enable npm imports with --npm-worker PATH."
+  checkNpm :: ModuleName -> Maybe FilePath -> [Value] -> Make (Either T.Text NpmReply)
+  checkNpm _ _ _ = pure $ Left "Enable npm imports with --npm-worker PATH."
 
   ffiCodegen :: Maybe T.Text -> CF.Module CF.Ann -> Make ()
   ffiCodegen npm m = do
@@ -337,9 +337,12 @@ buildMakeActions outputDir filePathMap foreigns usePrefix =
 -- | Check npm imports with a worker shared by all modules.
 withNpm :: FilePath -> NpmSession -> MakeActions Make -> MakeActions Make
 withNpm outputDir session actions = actions
-  { checkNpm = \mn calls -> makeIO "check npm imports" $ do
+  { checkNpm = \mn sourceFile calls -> makeIO "check npm imports" $ do
       directory <- makeAbsolute $ outputDir </> T.unpack (runModuleName mn)
-      runNpmRequest session $ object ["tag" .= String "check", "directory" .= directory, "calls" .= calls]
+      sourceDir <- traverse (makeAbsolute . takeDirectory) sourceFile
+      runNpmRequest session $ object $
+        ["tag" .= String "check", "directory" .= directory, "calls" .= calls]
+          <> maybeToList (("sourceDirectory" .=) <$> sourceDir)
   }
 
 data ForeignModuleType = ESModule | CJSModule deriving (Show)

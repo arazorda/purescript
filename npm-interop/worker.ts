@@ -15,10 +15,10 @@ async function respond(request: Request): Promise<Response> {
   project ??= new NpmProject()
   if (request.tag === "symbols") {
     const { lookup } = await import("./symbols.ts")
-    return lookup(project, request.directory, request.specifier, request.prefix)
+    return lookup(project, request.directory, request.specifier, request.prefix, request.sourceDirectory)
   }
   const { check } = await import("./checker.ts")
-  const outcome = await check(project, request.directory, request.calls)
+  const outcome = await check(project, request.directory, request.calls, request.sourceDirectory)
   if ("tag" in outcome) return outcome
   if (cached) save(request, outcome.response, outcome.inputs)
   return outcome.response

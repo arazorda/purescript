@@ -166,3 +166,79 @@ test("accepts and caches node:* built-ins checked against @types/node, and rejec
   assert.ok("response" in dual, JSON.stringify(dual))
   assert.deepEqual(dual.response.calls[0]!.result, { tag: "String" })
 })
+
+test("monorepo sourceDirectory resolves package-local @types/node and invalidates cache on changes", async t => {
+  const { path, install, write } = workspace(t)
+  const sourceDir = path("apps/web/src/Server")
+  const outDir = path("output/Server.Crypto")
+  mkdirSync(sourceDir, { recursive: true })
+  const cryptoRequest = {
+    tag: "check" as const,
+    directory: outDir,
+    sourceDirectory: sourceDir,
+    calls: [
+      { binding: "call0", member: "randomInt", target: { tag: "package" as const, specifier: "node:crypto" }, args: [{ tag: "literal" as const, value: 10 }] },
+      { kind: "read" as const, binding: "call1", member: "constants", path: ["RSA_PKCS1_PADDING"], target: { tag: "package" as const, specifier: "node:crypto" } },
+    ],
+  }
+
+  // Without @types/node in either leaf or root, node:crypto fails.
+  const missing = await check(new NpmProject(), outDir, cryptoRequest.calls, sourceDir)
+  assert.ok("errors" in missing)
+
+  // Installing @types/node ONLY in apps/web/node_modules/@types/node makes node:crypto check & cache cleanly.
+  mkdirSync(path("apps/web/node_modules/@types"), { recursive: true })
+  symlinkSync(join(import.meta.dirname, "node_modules/@types/node"), path("apps/web/node_modules/@types/node"), "dir")
+  const project = new NpmProject()
+  assert.equal(load(cryptoRequest), undefined)
+  const ok = await check(project, outDir, cryptoRequest.calls, sourceDir)
+  assert.ok("response" in ok, JSON.stringify(ok))
+  assert.deepEqual(ok.response.calls.map(c => c.result), [{ tag: "Number" }, { tag: "Number" }])
+  save(cryptoRequest, ok.response, ok.inputs)
+  assert.deepEqual(load(cryptoRequest), ok.response)
+
+  // Moving the module to another sourceDirectory without @types/node misses cache and fails.
+  const otherSourceDir = path("apps/other/src")
+  mkdirSync(otherSourceDir, { recursive: true })
+  assert.equal(load({ ...cryptoRequest, sourceDirectory: otherSourceDir }), undefined)
+  const otherOutcome = await check(project, outDir, cryptoRequest.calls, otherSourceDir)
+  assert.ok("errors" in otherOutcome)
+
+  // Root-installed packages using `/// <reference types="node" />` also see leaf @types/node.
+  install("node_modules/buf-pkg", {
+    exports: { ".": { import: { types: "./index.d.mts", default: "./index.mjs" } } },
+  }, {
+    "index.d.mts": '/// <reference types="node" />\nexport declare function makeBuf(): Buffer',
+    "index.mjs": "export const makeBuf = () => Buffer.from([1])",
+  })
+  const bufOutcome = await check(project, path("output/Server.Image"), [
+    { binding: "call0", member: "makeBuf", target: { tag: "package", specifier: "buf-pkg" }, args: [] },
+  ], sourceDir)
+  assert.ok("response" in bufOutcome, JSON.stringify(bufOutcome))
+  assert.deepEqual(bufOutcome.response.calls[0]!.result, { tag: "Uint8Array" })
+
+  // Regular packages still require resolution from output directory, not sourceDirectory.
+  install("apps/web/node_modules/leaf-only", { type: "module", types: "./index.d.ts", main: "./index.js" }, {
+    "index.d.ts": "export declare function hi(): string",
+    "index.js": 'export const hi = () => "hi"',
+  })
+  const leafOnly = await check(project, path("output/Server.Leaf"), [
+    { binding: "call0", member: "hi", target: { tag: "package", specifier: "leaf-only" }, args: [] },
+  ], sourceDir)
+  assert.ok("errors" in leafOnly)
+
+  // Removing leaf @types/node invalidates the cached node:crypto entry.
+  rmSync(path("apps/web/node_modules/@types/node"), { recursive: true, force: true })
+  assert.equal(load(cryptoRequest), undefined)
+
+  // Installing @types/node at root succeeds and caches, then adding a nearer leaf copy invalidates the cache.
+  mkdirSync(path("node_modules/@types"), { recursive: true })
+  symlinkSync(join(import.meta.dirname, "node_modules/@types/node"), path("node_modules/@types/node"), "dir")
+  const rootFallback = await check(project, outDir, cryptoRequest.calls, sourceDir)
+  assert.ok("response" in rootFallback, JSON.stringify(rootFallback))
+  save(cryptoRequest, rootFallback.response, rootFallback.inputs)
+  assert.deepEqual(load(cryptoRequest), rootFallback.response)
+  write("apps/web/node_modules/@types/node/package.json", JSON.stringify({ name: "@types/node", types: "index.d.ts" }))
+  write("apps/web/node_modules/@types/node/index.d.ts", "")
+  assert.equal(load(cryptoRequest), undefined)
+})

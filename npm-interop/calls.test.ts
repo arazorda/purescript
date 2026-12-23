@@ -6,14 +6,14 @@ import { test, type TestContext } from "node:test"
 import { pathToFileURL } from "node:url"
 import { check } from "./checker.ts"
 import { NpmProject } from "./project.ts"
-import type { Arg, Call, Output, Primitive } from "./protocol.ts"
+import type { Arg, CallSpec, Output, Primitive } from "./protocol.ts"
 
 function write(path: string, text: string) {
   mkdirSync(join(path, ".."), { recursive: true })
   writeFileSync(path, text)
 }
 
-const call = (specifier: string) => (member: string, ...args: Arg[]): Omit<Call, "binding"> =>
+const call = (specifier: string) => (member: string, ...args: Arg[]): CallSpec =>
   ({ member, target: { tag: "package", specifier }, args })
 const [data, counter, hooks, lists] = [call("fixture"), call("counter"), call("hooks"), call("lists")]
 
@@ -140,8 +140,8 @@ function project(t: TestContext) {
     mkdirSync(join(root, "node_modules", "@types"), { recursive: true })
     symlinkSync(join(import.meta.dirname, "node_modules", "@types", "node"), join(root, "node_modules", "@types", "node"), "dir")
   }
-  const run = (calls: Omit<Call, "binding">[]) => check(npm, output, calls.map((call, i) => ({ binding: `call${i}`, ...call })))
-  async function accepted(calls: Omit<Call, "binding">[]) {
+  const run = (calls: CallSpec[]) => check(npm, output, calls.map((call, i) => ({ binding: `call${i}`, ...call })))
+  async function accepted(calls: CallSpec[]) {
     const outcome = await run(calls)
     assert.ok("response" in outcome, JSON.stringify(outcome))
     return outcome.response
@@ -152,11 +152,11 @@ function project(t: TestContext) {
     linkNodeTypes,
     accepted,
     // Check each call alone, since a type error hides any later problems.
-    async rejected(calls: Omit<Call, "binding">[]) {
+    async rejected(calls: CallSpec[]) {
       const outcomes = await Promise.all(calls.map(call => run([call])))
       return calls.flatMap(({ member }, i) => "response" in outcomes[i]! ? [] : [member])
     },
-    async load(calls: Omit<Call, "binding">[]) {
+    async load(calls: CallSpec[]) {
       const file = join(output, "foreign.mjs")
       write(file, (await accepted(calls)).js)
       return import(pathToFileURL(file).href)
@@ -361,10 +361,10 @@ test("an any that a call returned meets nothing but any and unknown", async t =>
     lists("bag"), lists("open", result("call7")),
     lists("same", items(literal("a"))), lists("join", result("call9")),
   ])
-  const after = async (first: Omit<Call, "binding">, ...then: Omit<Call, "binding">[]) => {
+  const after = async (first: CallSpec, ...then: CallSpec[]) => {
     for (const call of then) await assert.rejects(accepted([first, call]), /any/, call.member)
   }
-  const method = (member: string): Omit<Call, "binding"> => ({ member, target: { tag: "result", call: "call0" }, args: [] })
+  const method = (member: string): CallSpec => ({ member, target: { tag: "result", call: "call0" }, args: [] })
   await after(lists("vague"), lists("text", result("call0")), lists("join", result("call0")), lists("text", { tag: "effect", call: "call0" }),
     lists("join", items(result("call0"))), method("anything"))
   await after(lists("anys"), lists("join", result("call0")))
@@ -596,4 +596,110 @@ test("arrays and settled values are copied both ways", async t => {
   assert.equal(await adapter.call5(Promise.resolve({ tags }))(), 2)
   assert.deepEqual(tags, ["a"])
   assert.equal(adapter.call6(["x", "y"])(), "x,y")
+})
+
+test("property-chain and bare value reads check against TypeScript and copy records", async t => {
+  const env = project(t)
+  env.linkNodeTypes()
+  env.pkg("meta", `
+    declare function sharp(): { ok: boolean }
+    declare namespace sharp {
+      const versions: { sharp: string; vips: string; glib?: string }
+      const special: { "a-b": number; "class": boolean; "__proto__": string }
+      const maybe: { nested: string } | undefined
+      const loose: any
+      const big: bigint
+      const nothing: null
+      const service: { ping(name: string): string }
+    }
+    export default sharp
+    export declare const version: string
+    export declare const config: { mode: "fast" | "slow"; retries: number }
+    export declare const anyExport: any
+    export declare function usePadding(n: number): number
+  `, `
+    let reads = 0
+    function sharp() { return { ok: true } }
+    sharp.versions = { sharp: "0.35.6", vips: "8.17.0", secret: true }
+    sharp.special = { "a-b": 42, "class": true, ["__proto__"]: "safe" }
+    sharp.service = { ping(name) { reads++; return "pong:" + name + ":" + reads } }
+    export default sharp
+    export const version = "1.2.3"
+    export const config = { mode: "fast", retries: 3, hidden: "nope" }
+    export const anyExport = { raw: 1 }
+    export const usePadding = n => n + 1
+  `)
+  const read = (specifier: string) => (member: string, ...path: string[]): CallSpec =>
+    ({ kind: "read", member, path, target: { tag: "package", specifier } })
+  const metaRead = read("meta")
+  const metaCall = call("meta")
+  const cryptoRead = read("node:crypto")
+
+  const batch: CallSpec[] = [
+    metaRead("default", "versions", "sharp"),
+    metaRead("default", "versions"),
+    metaRead("default", "versions", "glib"),
+    metaRead("default", "special", "a-b"),
+    metaRead("default", "special", "class"),
+    metaRead("default", "special", "__proto__"),
+    metaRead("version"),
+    metaRead("config"),
+    metaRead("anyExport"),
+    metaRead("default", "service"),
+    { member: "ping", target: { tag: "result", call: "call9" }, args: [literal("world")] },
+    cryptoRead("constants", "RSA_PKCS1_PADDING"),
+    metaCall("usePadding", { tag: "effect", call: "call11" }),
+  ]
+  const { calls } = await env.accepted(batch)
+  assert.deepEqual(calls.map(c => c.result), [
+    { tag: "String" },
+    {
+      tag: "record",
+      fields: [
+        ["sharp", { tag: "String" }],
+        ["vips", { tag: "String" }],
+        ["glib", { tag: "nullable", value: { tag: "String" } }],
+      ],
+    },
+    { tag: "nullable", value: { tag: "String" } },
+    { tag: "Number" },
+    { tag: "Boolean" },
+    { tag: "String" },
+    { tag: "String" },
+    { tag: "record", fields: [["mode", { tag: "String" }], ["retries", { tag: "Number" }]] },
+    { tag: "Foreign" },
+    { tag: "Opaque" },
+    { tag: "String" },
+    { tag: "Number" },
+    { tag: "Number" },
+  ])
+  const adapter = await env.load(batch)
+  assert.equal(adapter.call0(), "0.35.6")
+  // Records are copied without undeclared fields.
+  const versions = adapter.call1()
+  assert.deepEqual(versions, { sharp: "0.35.6", vips: "8.17.0", glib: undefined })
+  versions.sharp = "mutated"
+  assert.equal(adapter.call1().sharp, "0.35.6")
+  assert.equal(adapter.call2(), undefined)
+  assert.equal(adapter.call3(), 42)
+  assert.equal(adapter.call4(), true)
+  assert.equal(adapter.call5(), "safe")
+  assert.equal(adapter.call6(), "1.2.3")
+  assert.deepEqual(adapter.call7(), { mode: "fast", retries: 3 })
+  const svc = adapter.call9()
+  assert.equal(adapter.call10(svc)("world")(), "pong:world:1")
+  const rsa = adapter.call11()
+  assert.equal(typeof rsa, "number")
+  assert.equal(adapter.call12(adapter.call11)(), rsa + 1)
+
+  // Missing properties, missing exports, nullable intermediates, any receivers, and unsupported leaf types fail.
+  assert.deepEqual(await env.rejected([
+    metaRead("default", "versions", "missing"),
+    metaRead("nope"),
+    metaRead("default", "maybe", "nested"),
+    metaRead("default", "loose", "nested"),
+    metaRead("anyExport", "nested"),
+    metaRead("default", "big"),
+    metaRead("default", "nothing"),
+  ]), ["default", "nope", "default", "default", "anyExport", "default", "default"])
 })

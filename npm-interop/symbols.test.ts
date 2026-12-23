@@ -109,3 +109,18 @@ test("resolves default exports for ESM/CJS packages and symbols for node:crypto"
   assert.ok(cryptoRes.tag === "symbols", JSON.stringify(cryptoRes))
   assert.deepEqual(cryptoRes.symbols.map(s => s.name), ["createHash", "createHmac"])
 })
+
+test("resolves node:* symbols from package-local @types/node via sourceDirectory", t => {
+  const root = fixture(t)
+  const sourceDir = path.join(root, "apps/web/src/Server")
+  const out = path.join(root, "output/Server.Crypto")
+  fs.mkdirSync(sourceDir, { recursive: true })
+  fs.mkdirSync(path.join(root, "apps/web/node_modules/@types"), { recursive: true })
+  fs.symlinkSync(path.join(import.meta.dirname, "node_modules/@types/node"), path.join(root, "apps/web/node_modules/@types/node"), "dir")
+  const project = new NpmProject()
+  const withoutSource = lookup(project, out, "node:crypto", "createH")
+  assert.equal(withoutSource.tag, "failed")
+  const withSource = lookup(project, out, "node:crypto", "createH", sourceDir)
+  assert.ok(withSource.tag === "symbols", JSON.stringify(withSource))
+  assert.deepEqual(withSource.symbols.map(s => s.name), ["createHash", "createHmac"])
+})

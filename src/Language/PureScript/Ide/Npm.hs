@@ -20,7 +20,7 @@ import Language.PureScript.Ide.State (getFileState)
 import Language.PureScript.Ide.Types (Completion(..), Ide, IdeConfiguration(..), IdeEnvironment(..), IdeFileState(..), Success(..))
 import Language.PureScript.Make.NpmSession (runNpmRequest)
 import System.Directory (makeAbsolute)
-import System.FilePath ((</>))
+import System.FilePath ((</>), takeDirectory)
 
 data NpmQuery = NpmQuery
   { npmModule :: P.ModuleName
@@ -65,16 +65,21 @@ findNpmCompletions :: (Ide m, MonadError IdeError m) => NpmQuery -> m Success
 findNpmCompletions NpmQuery{..} = do
   env <- ask
   session <- orFail "Start the IDE server with --npm-worker PATH to look up npm packages." (ideNpmSession env)
+  loaded <- Map.lookup npmModule . fsModules <$> getFileState
   specifier <- case npmPackage of
     Specifier specifier -> pure specifier
-    Imported alias -> do
-      loaded <- Map.lookup npmModule . fsModules <$> getFileState
+    Imported alias ->
       orFail ("Module " <> P.runModuleName npmModule <> " has no npm import with alias " <> P.runModuleName alias <> " in its loaded source.") $
         head [specifier | Just (P.Module _ _ _ decls _, _) <- [loaded], P.NpmImportDeclaration _ specifier name <- decls, name == alias]
+  let sourceFile = case loaded of
+        Just (_, fp) | not (null fp) -> Just fp
+        _ -> Nothing
   reply <- liftIO $ do
     directory <- makeAbsolute $ confOutputPath (ideConfiguration env) </> T.unpack (P.runModuleName npmModule)
-    runNpmRequest session $ A.object
+    sourceDir <- traverse (makeAbsolute . takeDirectory) sourceFile
+    runNpmRequest session $ A.object $
       ["tag" .= ("symbols" :: Text), "directory" .= directory, "specifier" .= specifier, "prefix" .= prefix]
+        <> maybe [] (\dir -> ["sourceDirectory" .= dir]) sourceDir
   case reply of
     Right (Symbols (Right symbols)) -> pure . CompletionResult $ completion specifier <$> select symbols
     Right (Symbols (Left message)) -> throwError (GeneralError message)

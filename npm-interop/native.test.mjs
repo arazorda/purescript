@@ -3,8 +3,9 @@
 // and the checker can resolve the installed packages without a global package.
 import assert from "node:assert/strict"
 import { execFileSync, spawnSync } from "node:child_process"
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs"
-import { join } from "node:path"
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { dirname, join } from "node:path"
 import { test } from "node:test"
 import { pathToFileURL } from "node:url"
 
@@ -821,4 +822,176 @@ make = Id.nanoid(6)
   assert.equal(run.status, 0, run.stderr)
   const graph = JSON.parse(run.stdout)
   assert.deepEqual(graph.UsesNpm.depends, ["Effect"])
+})
+
+test("bare qualified npm property-chain reads compile, copy records, and restore names in errors", async t => {
+  const { cwd, write, compile, load } = workspace(t)
+  mkdirSync(join(cwd, "node_modules/sharp-meta/dist"), { recursive: true })
+  write("node_modules/sharp-meta/package.json", JSON.stringify({
+    name: "sharp-meta",
+    exports: { ".": { import: { types: "./dist/index.d.mts", default: "./dist/index.mjs" } } },
+  }))
+  write("node_modules/sharp-meta/dist/index.d.mts", `
+    export interface Versions { sharp: string; vips: string; glib?: string }
+    declare function sharp(input: string): string
+    declare namespace sharp {
+      const versions: Versions
+      const service: { ping(tag: string): string }
+    }
+    export default sharp
+    export declare const tag: string
+    export declare function addOne(n: number): number
+  `)
+  write("node_modules/sharp-meta/dist/index.mjs", `
+    function sharp(input) { return "img:" + input }
+    sharp.versions = { sharp: "0.35.6", vips: "8.17.0", internal: 99 }
+    sharp.service = { ping(t) { return "pong:" + t } }
+    export default sharp
+    export const tag = "meta-v1"
+    export const addOne = n => n + 1
+  `)
+  write("Data.Nullable.purs", nullableModule)
+  write("Data.Nullable.js", nullableJs)
+  write("Reads.purs", `module Reads where
+import Prelude (bind)
+import Data.Nullable (Nullable)
+import Effect (Effect)
+import npm "sharp-meta" as Sharp
+import npm "node:crypto" as Crypto
+
+sharpVersion :: Effect String
+sharpVersion = Sharp.default.versions.sharp
+
+allVersions :: Effect { sharp :: String, vips :: String, glib :: Nullable String }
+allVersions = Sharp.default.versions
+
+glibVersion :: Effect (Nullable String)
+glibVersion = Sharp.default.versions.glib
+
+bareTag :: Effect String
+bareTag = Sharp.tag
+
+callStillWorks :: Effect String
+callStillWorks = Sharp.default("ok")
+
+rsaPadding :: Effect Number
+rsaPadding = Crypto.constants."RSA_PKCS1_PADDING"
+
+inlineConstantArg :: Effect Number
+inlineConstantArg = Sharp.addOne(Crypto.constants."RSA_PKCS1_PADDING")
+
+boundHandleRead :: Effect String
+boundHandleRead = do
+  svc <- Sharp.default.service
+  svc.ping("hi")
+`)
+  assert.deepEqual(compile(["Reads.purs", "Data.Nullable.purs"], true, ["--codegen", "js,docs"]), [])
+  const docs = readFileSync(join(cwd, "output", "Reads", "docs.json"), "utf8")
+  assert.doesNotMatch(docs, /\$npmCall|\$NpmObject/)
+  const api = await load("Reads")
+  assert.equal(api.sharpVersion(), "0.35.6")
+  const versions = api.allVersions()
+  assert.deepEqual(versions, { sharp: "0.35.6", vips: "8.17.0", glib: undefined })
+  versions.sharp = "changed"
+  assert.equal(api.allVersions().sharp, "0.35.6")
+  assert.equal(api.glibVersion(), undefined)
+  assert.equal(api.bareTag(), "meta-v1")
+  assert.equal(api.callStillWorks(), "img:ok")
+  const rsa = api.rsaPadding()
+  assert.equal(typeof rsa, "number")
+  assert.equal(api.inlineConstantArg(), rsa + 1)
+  assert.equal(api.boundHandleRead(), "pong:hi")
+
+  // Missing nested property reports NpmImportError at the property chain's line.
+  write("MissingProp.purs", `module MissingProp where
+import Effect (Effect)
+import npm "sharp-meta" as Sharp
+bad :: Effect String
+bad = Sharp.default.versions.nope
+`)
+  const [missingErr] = compile(["MissingProp.purs", "Data.Nullable.purs"])
+  assert.equal(missingErr.errorCode, "NpmImportError")
+  assert.equal(missingErr.position.startLine, 5)
+  assert.match(missingErr.message, /nope/)
+
+  // Type mismatch restores the readable property path instead of $npmCall.
+  write("WrongType.purs", `module WrongType where
+import Effect (Effect)
+import npm "sharp-meta" as Sharp
+bad :: Effect Int
+bad = Sharp.default.versions.sharp
+`)
+  const [typeErr] = compile(["WrongType.purs", "Data.Nullable.purs"])
+  assert.equal(typeErr.errorCode, "TypesDoNotUnify")
+  assert.equal(typeErr.position.startLine, 5)
+  assert.doesNotMatch(typeErr.message, /\$npmCall/)
+})
+
+test("monorepo leaf @types/node resolves node:crypto and /// <reference types='node' /> when compiled from root", async t => {
+  // Place outside npm-interop so no ambient node_modules/@types/node exists above output/.
+  const cwd = realpathSync(mkdtempSync(join(tmpdir(), "purs-monorepo-")))
+  t.after(() => rmSync(cwd, { recursive: true, force: true }))
+  const write = (rel, contents) => {
+    mkdirSync(dirname(join(cwd, rel)), { recursive: true })
+    writeFileSync(join(cwd, rel), contents)
+  }
+  const compile = files => {
+    const run = spawnSync(purs, ["compile", "--json-errors", "--npm-worker", worker, ...files, ...dependencies],
+      { cwd, encoding: "utf8", timeout: 60000 })
+    if (run.error) throw run.error
+    assert.ok(run.stdout.trim(), run.stderr || run.signal)
+    const { errors } = JSON.parse(run.stdout)
+    assert.equal(run.status, errors.length ? 1 : 0, run.stderr)
+    return errors
+  }
+
+  write("apps/web/src/Data/ArrayBuffer/Types.purs", arrayBufferTypes)
+  write("apps/web/src/Server/Crypto.purs", `module Server.Crypto where
+import Prelude (bind)
+import Effect (Effect)
+import npm "node:crypto" as Crypto
+
+sha256 :: String -> Effect String
+sha256 text = do
+  h <- Crypto.createHash("sha256")
+  _ <- h.update(text)
+  h.digest("hex")
+
+rsaPadding :: Effect Number
+rsaPadding = Crypto.constants."RSA_PKCS1_PADDING"
+`)
+  write("node_modules/buf-lib/package.json", JSON.stringify({
+    name: "buf-lib",
+    exports: { ".": { import: { types: "./index.d.mts", default: "./index.mjs" } } },
+  }))
+  write("node_modules/buf-lib/index.d.mts", '/// <reference types="node" />\nexport declare function bytes(): Buffer\n')
+  write("node_modules/buf-lib/index.mjs", "export const bytes = () => Buffer.from([4, 5, 6])\n")
+  write("apps/web/src/Server/Image.purs", `module Server.Image where
+import Data.ArrayBuffer.Types (Uint8Array)
+import Effect (Effect)
+import npm "buf-lib" as Buf
+
+readBytes :: Effect Uint8Array
+readBytes = Buf.bytes()
+`)
+
+  const files = [
+    "apps/web/src/Data/ArrayBuffer/Types.purs",
+    "apps/web/src/Server/Crypto.purs",
+    "apps/web/src/Server/Image.purs",
+  ]
+  // Before installing @types/node in apps/web, compiling node:crypto fails.
+  const before = compile(["apps/web/src/Server/Crypto.purs"])
+  assert.equal(before[0].errorCode, "NpmImportError")
+
+  // Install @types/node ONLY inside the leaf package apps/web/node_modules/@types/node.
+  mkdirSync(join(cwd, "apps/web/node_modules/@types"), { recursive: true })
+  symlinkSync(join(root, "node_modules/@types/node"), join(cwd, "apps/web/node_modules/@types/node"), "dir")
+
+  assert.deepEqual(compile(files), [])
+  const cryptoMod = await import(pathToFileURL(join(cwd, "output/Server.Crypto/index.js")).href)
+  assert.equal(cryptoMod.sha256("hello")(), "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824")
+  assert.equal(typeof cryptoMod.rsaPadding(), "number")
+  const imageMod = await import(pathToFileURL(join(cwd, "output/Server.Image/index.js")).href)
+  assert.deepEqual([...imageMod.readBytes()], [4, 5, 6])
 })

@@ -8,9 +8,15 @@ const object = (fields: [name: string, value: string][]) =>
   // A computed key also makes "__proto__" an ordinary field.
   `{ ${fields.map(([name, value]) => `[${JSON.stringify(name)}]: ${value}`).join(", ")} }`
 
-// Each call is a constant without an annotation, so no expected type can
+const propertyAccess = (path: string[]) => path.map(prop => `[${JSON.stringify(prop)}]`).join("")
+
+// Each call or read is a constant without an annotation, so no expected type can
 // influence inference and later calls see exactly what TypeScript inferred.
-function typedCall({ binding, member, target, args }: Call, i: number): string {
+function typedCall(item: Call, i: number): string {
+  if (item.kind === "read") {
+    return `import { ${item.member} as $target${i} } from ${JSON.stringify(item.target.specifier)}; const _${item.binding} = $target${i}${propertyAccess(item.path)}\n`
+  }
+  const { binding, member, target, args } = item
   const call = `(${args.map(typedArg).join(", ")})\n`
   return target.tag === "result" ? `const _${binding} = _${target.call}.${member}${call}`
     : `import { ${member} as $target${i} } from ${JSON.stringify(target.specifier)}; const _${binding} = $target${i}${call}`
@@ -44,7 +50,15 @@ function typedOutput(output: Output): string {
   }
 }
 
-function adapter({ binding, member, target, args }: Call, i: number, results: ReadonlyMap<string, Type>): string {
+function adapter(item: Call, i: number, results: ReadonlyMap<string, Type>): string {
+  if (item.kind === "read") {
+    const value = copy(results.get(item.binding)!, `$target${i}${propertyAccess(item.path)}`)
+    return `import { ${item.member} as $target${i} } from ${JSON.stringify(item.target.specifier)}\n\
+const $adapter${i} = () => ${value}
+export { $adapter${i} as ${item.binding} }
+`
+  }
+  const { binding, member, target, args } = item
   const method = target.tag === "result"
   const values = args.map((arg, j) => runtimeArg(arg, `a${j}`, results)).join(", ")
   const call = copy(results.get(binding)!, `${method ? `self.${member}` : `$target${i}`}(${values})`)
@@ -97,12 +111,12 @@ function copy(type: Type, value: string): string {
   }
 }
 
-export async function check(project: NpmProject, directory: string, calls: Call[]): Promise<Failed | { response: Checked, inputs: Inputs }> {
+export async function check(project: NpmProject, directory: string, calls: Call[], sourceDirectory?: string): Promise<Failed | { response: Checked, inputs: Inputs }> {
   const specifiers = new Set(calls.flatMap(({ target }) => target.tag === "package" ? [target.specifier] : []))
   const resolving = resolveAtRuntime(directory, [...specifiers])
   const sources = calls.map(typedCall)
   const builtins = [...specifiers].some(specifier => specifier.startsWith("node:"))
-  const { program, source, reads } = project.open(directory, sources.join(""), builtins)
+  const { program, source, reads } = project.open(directory, sources.join(""), builtins, sourceDirectory)
   let end = 0
   const ends = sources.map(text => end += text.length)
   const firstBuiltin = Math.max(0, calls.findIndex(({ target }) => target.tag === "package" && target.specifier.startsWith("node:")))
@@ -127,22 +141,35 @@ export async function check(project: NpmProject, directory: string, calls: Call[
   const results = new Map<string, Type>()
   const checked: Checked["calls"] = []
   source.statements.filter(ts.isVariableStatement).forEach((statement, i) => {
-    const expression = statement.declarationList.declarations[0]!.initializer as ts.CallExpression
+    const item = calls[i]!
+    const expression = statement.declarationList.declarations[0]!.initializer!
     const fail = (message: string) => { errors.push({ call: i, message }) }
-    if (isAny(checker.getTypeAtLocation(expression.expression))) return fail(`Cannot verify this call: ${calls[i]!.member} is declared as any`)
-    expression.arguments.forEach((argument, j) => {
-      if (!isVerified(argument, checker)) fail(`Cannot verify argument ${j + 1}: a type is any where the other is not. Only a Foreign can meet any`)
-    })
-    const callbacks = expression.arguments.map((argument, j) => {
-      if (!ts.isArrowFunction(argument)) return null
-      const inputs = callbackInputs(argument, checker)
-      if (typeof inputs === "string") fail(`Unsupported callback in argument ${j + 1}: ${inputs}`)
-      return typeof inputs === "string" ? null : inputs
-    })
+    let callbacks: (JSPrimitive[] | null)[] = []
+    if (item.kind === "read") {
+      let receiver = expression
+      while (ts.isElementAccessExpression(receiver)) {
+        receiver = receiver.expression
+        if (isAny(checker.getTypeAtLocation(receiver))) {
+          return fail(`Cannot verify property read '${[item.member, ...item.path].join(".")}': receiver is declared as any`)
+        }
+      }
+    } else {
+      const invocation = expression as ts.CallExpression
+      if (isAny(checker.getTypeAtLocation(invocation.expression))) return fail(`Cannot verify this call: ${item.member} is declared as any`)
+      invocation.arguments.forEach((argument, j) => {
+        if (!isVerified(argument, checker)) fail(`Cannot verify argument ${j + 1}: a type is any where the other is not. Only a Foreign can meet any`)
+      })
+      callbacks = invocation.arguments.map((argument, j) => {
+        if (!ts.isArrowFunction(argument)) return null
+        const inputs = callbackInputs(argument, checker)
+        if (typeof inputs === "string") fail(`Unsupported callback in argument ${j + 1}: ${inputs}`)
+        return typeof inputs === "string" ? null : inputs
+      })
+    }
     const type = checker.getTypeAtLocation(expression)
     const result = describe(type, checker) ?? (isHandle(type, checker) ? { tag: "Opaque" as const } : undefined)
     if (!result) return fail(`Unsupported result type '${checker.typeToString(type)}'. Expected a primitive, Uint8Array, nullable, array or closed record of data, promise, any, a union of two of these, or a library object`)
-    results.set(calls[i]!.binding, result)
+    results.set(item.binding, result)
     checked.push({ result, callbacks })
   })
   if (errors.length) return { tag: "failed", errors }

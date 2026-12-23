@@ -3,8 +3,8 @@ import { messageOf, type NpmProject } from "./project.ts"
 import type { NpmSymbol, Response } from "./protocol.ts"
 
 // Callable exports PureScript can name, resolved as the compiler does.
-export function lookup(project: NpmProject, directory: string, specifier: string, prefix: string): Response {
-  const { program, source } = project.open(directory, `import * as npm from ${JSON.stringify(specifier)}`, specifier.startsWith("node:"))
+export function lookup(project: NpmProject, directory: string, specifier: string, prefix: string, sourceDirectory?: string): Response {
+  const { program, source } = project.open(directory, `import * as npm from ${JSON.stringify(specifier)}`, specifier.startsWith("node:"), sourceDirectory)
   // CJS `export = fn` packages reject `import * as` (TS2497) even though `default` is importable in ESM.
   const error = ts.getPreEmitDiagnostics(program, source).find(diagnostic => diagnostic.code !== 2497)
   if (error) return { tag: "failed", errors: [{ call: 0, message: messageOf(error) }] }

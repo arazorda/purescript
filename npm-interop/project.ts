@@ -1,5 +1,5 @@
 import { once } from "node:events"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 import { Worker } from "node:worker_threads"
 import ts from "typescript"
@@ -38,13 +38,23 @@ export function packageProblem(resolution: Resolution, types: string): string | 
   return url.startsWith("file:") && disk.fileExists(fileURLToPath(url)) ? undefined : `its JavaScript ${url} is missing`
 }
 
+function ancestors(start: string): string[] {
+  const dirs: string[] = []
+  let dir = start
+  while (true) {
+    dirs.push(dir)
+    const parent = dirname(dir)
+    if (parent === dir) return dirs
+    dir = parent
+  }
+}
+
 export class NpmProject {
   readonly #parsed = new Map<string, ts.SourceFile>()
 
   // A program for one generated module beside the emitted JavaScript.
   // Declarations keep their parse while their text is unchanged.
-  open(directory: string, text: string, builtins = false): { program: ts.Program, source: ts.SourceFile, reads: Inputs["reads"] } {
-    const compilerOptions = builtins ? { ...options, types: ["node"] } : options
+  open(directory: string, text: string, builtins = false, sourceDirectory?: string): { program: ts.Program, source: ts.SourceFile, reads: Inputs["reads"] } {
     const file = join(directory, "__purs_npm.mts")
     // Mark the virtual module as ESM so NodeNext picks "import" exports (.d.mts)
     // to match Node.js at runtime rather than falling back to "require" (.d.cts).
@@ -63,12 +73,29 @@ export class NpmProject {
     }
     const fileExists = record("fileExists", disk.fileExists)
     const readFile = record("readFile", disk.readFile)
+    const directoryExists = record("directoryExists", disk.directoryExists)
+    // In monorepos where output/ lives at the workspace root, look for
+    // package-local node_modules/@types walking up from the .purs source
+    // before falling back to the output directory's ancestors.
+    let typeRoots: string[] | undefined
+    if (sourceDirectory) {
+      const outputAncestors = ancestors(directory)
+      const outputSet = new Set(outputAncestors)
+      const searchDirs = [...ancestors(sourceDirectory).filter(d => !outputSet.has(d)), ...outputAncestors]
+      const found = searchDirs.map(d => join(d, "node_modules", "@types")).filter(directoryExists)
+      if (found.length) typeRoots = found
+    }
+    const compilerOptions: ts.CompilerOptions = {
+      ...options,
+      ...(builtins ? { types: ["node"] } : {}),
+      ...(typeRoots ? { typeRoots } : {}),
+    }
     const host: ts.CompilerHost = {
       ...ts.createCompilerHost(compilerOptions),
       getCurrentDirectory: () => directory,
       fileExists: path => path === source.fileName || fileExists(path),
       readFile,
-      directoryExists: record("directoryExists", disk.directoryExists),
+      directoryExists,
       realpath: record("realpath", disk.realpath),
       getSourceFile: (path, parse) => {
         if (path === source.fileName) return source

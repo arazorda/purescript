@@ -1,15 +1,18 @@
 // The compiler writes one JSON request per line and reads one response per
 // line. Make/Npm.hs and Ide/Npm.hs are the other side.
 export type Request =
-  | { tag: "check", directory: string, calls: Call[] }
-  | { tag: "symbols", directory: string, specifier: string, prefix: string }
+  | { tag: "check", directory: string, sourceDirectory?: string, calls: Call[] }
+  | { tag: "symbols", directory: string, sourceDirectory?: string, specifier: string, prefix: string }
 
 export type Response = Checked | Failed | { tag: "symbols", symbols: NpmSymbol[] }
 export interface Checked { tag: "checked", js: string, calls: { result: Type, callbacks: (JSPrimitive[] | null)[] }[] }
 export interface Failed { tag: "failed", errors: { call: number, message: string }[] }
 
-// The adapter exports each call as its binding. Later calls refer to it.
-export interface Call { binding: string, member: string, target: Target, args: Arg[] }
+// The adapter exports each call or read as its binding. Later calls refer to it.
+export type Call = { binding: string } & CallSpec
+export type CallSpec =
+  | { kind?: "call", member: string, target: Target, args: Arg[] }
+  | { kind: "read", member: string, path: string[], target: { tag: "package", specifier: string } }
 export type Target = { tag: "package", specifier: string } | { tag: "result", call: string }
 
 export type Primitive = "Int" | JSPrimitive

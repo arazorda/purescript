@@ -17,6 +17,7 @@ module Language.PureScript.Make.Npm
 
 import Prelude
 
+import Control.Applicative ((<|>))
 import Control.Monad (foldM, unless, zipWithM_)
 import Control.Monad.Error.Class (MonadError(..))
 import Control.Monad.State.Strict (StateT, runStateT, state)
@@ -47,7 +48,7 @@ data Call = Call
   , arity :: Int
   }
 
-data Target = Package Text | Method Grouping
+data Target = Package Text | PackageRead Text [Text] | Method Grouping
 
 -- | Whether a method was the last argument of an application, as in @f r.m(x)@.
 data Grouping = Standalone | AfterFunction
@@ -122,19 +123,48 @@ hasNpmImports (Module _ _ _ decls _) = any npm decls
   npm NpmImportDeclaration{} = True
   npm _ = False
 
--- | Replace every direct call by an application of its private binding. '$'
--- cannot occur in a source identifier.
+-- | Replace every direct call and qualified npm property read by its private
+-- binding. '$' cannot occur in a source identifier.
 lowerCalls :: MonadError MultipleErrors m => Module -> m (Module, [Call])
 lowerCalls (Module ss comments mn ds exps) = do
   let packages = M.fromList [(alias, package) | NpmImportDeclaration _ package alias <- ds]
-      (lower, _, _) = everywhereOnValuesM pure (lowerExpr packages) pure
-  (decls, calls) <- runStateT (traverse lower [d | d <- ds, not (isImport d)]) []
-  pure (Module ss comments mn (map placeholder calls <> decls) exps, reverse calls)
+      (lowerDirect, _, _) = everywhereOnValuesM pure (lowerExpr packages) pure
+      (lowerReads, _, _) = everywhereOnValuesTopDownM pure (lowerRead packages) pure
+  (decls1, calls) <- runStateT (traverse lowerDirect [d | d <- ds, not (isImport d)]) []
+  (decls2, allCalls) <- if M.null packages
+    then pure (decls1, calls)
+    else runStateT (traverse lowerReads decls1) calls
+  let (newReads, oldCalls) = splitAt (length allCalls - length calls) allCalls
+      ordered = reverse newReads <> reverse oldCalls
+  pure (Module ss comments mn (map placeholder ordered <> decls2) exps, ordered)
   where
   isImport NpmImportDeclaration{} = True
   isImport _ = False
 
   placeholder c = ExternDeclaration (c.site, []) c.binding (signature (replicate c.arity Nothing) (srcTypeVar "result")) NpmAdapter
+
+lowerRead :: MonadError MultipleErrors m => M.Map ModuleName Text -> Expr -> StateT [Call] m Expr
+lowerRead packages expr = case npmAccess packages expr of
+  Just (pos, package, name, rawPath) -> do
+    path <- traverse (maybe (throwError $ npmError pos "A property name is not valid Unicode.") pure . decodeString) rawPath
+    ident <- state $ \calls ->
+      let binding = Ident $ "$npmCall" <> T.pack (show (length calls))
+      in (binding, Call pos (PackageRead package path) name binding 0 : calls)
+    pure $ case expr of
+      PositionedValue p com _ -> PositionedValue p com (Var pos (Qualified ByNullSourcePos ident))
+      _ -> Var pos (Qualified ByNullSourcePos ident)
+  Nothing -> pure expr
+
+npmAccess :: M.Map ModuleName Text -> Expr -> Maybe (SourceSpan, Text, Ident, [PSString])
+npmAccess packages = go [] Nothing
+  where
+  go props endSpan = \case
+    PositionedValue pos _ e -> go props (endSpan <|> Just pos) e
+    Accessor label inner -> go (label : props) endSpan inner
+    Var pos (Qualified (ByModuleName alias) name)
+      | Just package <- M.lookup alias packages ->
+          Just (maybe pos (widenSourceSpan pos) endSpan, package, name, props)
+    _ -> Nothing
 
 lowerExpr :: MonadError MultipleErrors m => M.Map ModuleName Text -> Expr -> StateT [Call] m Expr
 lowerExpr packages expr = case expr of
@@ -219,7 +249,7 @@ resolveNpm infer check candidates desugared = do
     let name = ProperName $ "$NpmObject" <> T.drop 8 (runIdent c.binding)
         object = (srcTypeConstructor (Qualified (ByModuleName mn) name), [ExternDataDeclaration (c.site, []) name kindType])
         (ret, objects) = maybe object (, []) actual
-        receiver = case c.target of { Method _ -> [Nothing]; Package _ -> [] }
+        receiver = case c.target of { Method _ -> [Nothing]; Package _ -> []; PackageRead _ _ -> [] }
     in (M.singleton c.binding $ (c.site, []) <$ signature (receiver <> callbacks) (srcTypeApp effectType ret), objects)
 
 -- | Generated signatures bypass name resolution, so their types would look
@@ -235,6 +265,10 @@ supportImports decls = M.fromListWith (<>)
 
 request :: Ident -> Ident -> A.Value -> [A.Value] -> A.Value
 request name export from args = A.object ["binding" .= runIdent name, "member" .= runIdent export, "target" .= from, "args" .= args]
+
+readRequest :: Ident -> Ident -> A.Value -> [Text] -> A.Value
+readRequest name export from path = A.object
+  ["kind" .= ("read" :: Text), "binding" .= runIdent name, "member" .= runIdent export, "path" .= path, "target" .= from]
 
 package' :: Text -> A.Value
 package' specifier = tagged "package" ["specifier" .= specifier]
@@ -276,6 +310,7 @@ linkCalls candidates m@(Module ss comments mn ds exps) = do
       | c.arity == 2 -> pure known
       | otherwise -> throwError . npmError c.site $ "Bind the receiver of " <> runIdent c.member <> " from an npm call in a do block before calling this method."
     Package _ -> pure $ S.insert c.binding known
+    PackageRead _ _ -> pure $ S.insert c.binding known
 
   field fields (App (Var _ (Qualified _ name)) receiver)
     | Just (Standalone, label) <- M.lookup name fields = Accessor label receiver
@@ -319,6 +354,7 @@ strip = \case
 callRequest :: (Expr -> Maybe A.Value) -> Call -> Maybe [Expr] -> Either Text A.Value
 callRequest reference c applied = case (c.target, applied) of
   (Package specifier, Just args) -> from (package' specifier) args
+  (PackageRead specifier path, Just []) -> pure $ readRequest c.binding c.member (package' specifier) path
   (Method _, Just (receiver : args)) | Just value <- reference receiver -> from value args
   _ -> Left "The arguments of this call are unknown."
   where
@@ -391,7 +427,11 @@ pretty :: SourceType -> Text
 pretty = T.stripEnd . T.pack . prettyPrintType maxBound
 
 memberNames :: [Call] -> M.Map Ident Ident
-memberNames calls = M.fromList [(c.binding, c.member) | c <- calls]
+memberNames calls = M.fromList [(c.binding, displayName c) | c <- calls]
+  where
+  displayName c = case c.target of
+    PackageRead _ path@(_ : _) -> Ident $ T.intercalate "." (runIdent c.member : path)
+    _ -> c.member
 
 -- | Use source names in type errors instead of generated ones.
 restoreNames :: M.Map Ident Ident -> MultipleErrors -> MultipleErrors
