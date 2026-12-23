@@ -286,10 +286,12 @@ buildMakeActions outputDir filePathMap foreigns usePrefix =
     case npm of
       Nothing -> ffiCodegen' foreigns codegenTargets (Just outputFilename) m
       Just adapters -> do
+        let emitAdapters = S.member JS codegenTargets || S.member CoreFn codegenTargets
+            companionTargets = if emitAdapters then S.insert JS codegenTargets else codegenTargets
         -- The companion module keeps a scope of its own.
-        ffiCodegen' foreigns codegenTargets (Just $ \mn _ -> outputFilename mn "foreign.original.js") m
+        ffiCodegen' foreigns companionTargets (Just $ \mn _ -> outputFilename mn "foreign.original.js") m
         let original = if requiresForeign m then "export * from \"./foreign.original.js\";\n" else ""
-        when (S.member JS codegenTargets) $
+        when emitAdapters $
           writeTextFile (outputFilename (CF.moduleName m) "foreign.js") (TE.encodeUtf8 $ original <> adapters)
 
   genSourceMap :: String -> String -> Int -> [SMap] -> Make ()

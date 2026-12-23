@@ -3,7 +3,7 @@
 // and the checker can resolve the installed packages without a global package.
 import assert from "node:assert/strict"
 import { execFileSync, spawnSync } from "node:child_process"
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { test } from "node:test"
@@ -79,48 +79,92 @@ foreign import original :: String
   assert.equal(error.errorCode, "MissingFFIModule")
 })
 
-const support = join(root, "support", "JS", "Npm.purs")
+const promiseModule = `module Control.Promise where
+foreign import data Promise :: Type -> Type
+type role Promise representational
+`
 
-test("literal options select marked overloads and a runtime flag preserves both results", async t => {
-  const { compile, load } = workspace(t)
-  const source = [join(root, "native", "Direct.purs"), support]
+const eitherModule = `module Data.Either where
+data Either a b = Left a | Right b
+either :: forall a b c. (a -> c) -> (b -> c) -> Either a b -> c
+either f _ (Left a) = f a
+either _ g (Right b) = g b
+`
+
+const maybeModule = `module Data.Maybe where
+data Maybe a = Nothing | Just a
+maybe :: forall a b. b -> (a -> b) -> Maybe a -> b
+maybe b _ Nothing = b
+maybe _ f (Just a) = f a
+`
+
+test("literal options select marked overloads and a runtime flag tags Either results", async t => {
+  const { write, compile, load } = workspace(t)
+  write("Control.Promise.purs", promiseModule)
+  write("Data.Either.purs", eitherModule)
+  write("Match.purs", `module Match where
+import Prelude (bind, pure, (<>))
+import Data.Either (Either(..))
+import Effect (Effect)
+import Direct (renderWith, renderDefault)
+
+describeWith :: Boolean -> String -> Effect String
+describeWith flag input = do
+  res <- renderWith flag input
+  pure case res of
+    Left html -> "sync:" <> html
+    Right _ -> "async"
+
+describeDefault :: String -> Effect String
+describeDefault input = do
+  res <- renderDefault input
+  pure case res of
+    Left html -> "sync:" <> html
+    Right _ -> "async"
+`)
+  const source = [join(root, "native", "Direct.purs"), "Match.purs", "Control.Promise.purs", "Data.Either.purs"]
   assert.deepEqual(compile(source), [])
   const direct = await load("Direct")
+  const match = await load("Match")
   assert.deepEqual(Object.keys(direct), ["render", "renderAsync", "renderDefault", "renderWith"])
   assert.equal(direct.render("# Hello")(), "<h1>Hello</h1>\n")
   const asyncResult = direct.renderAsync("a\nb")()
   assert.ok(asyncResult instanceof Promise)
   assert.equal(await asyncResult, "<p>a<br>b</p>\n")
-  assert.equal(direct.renderWith(false)("ok")(), "<p>ok</p>\n")
-  assert.ok(direct.renderWith(true)("ok")() instanceof Promise)
-  assert.equal(direct.renderDefault("ok")(), "<p>ok</p>\n")
+  assert.equal(match.describeWith(false)("ok")(), "sync:<p>ok</p>\n")
+  assert.equal(match.describeWith(true)("ok")(), "async")
+  assert.equal(match.describeDefault("ok")(), "sync:<p>ok</p>\n")
+  const asyncEither = direct.renderWith(true)("ok")()
+  assert.ok(asyncEither.value0 instanceof Promise)
+  assert.equal(await asyncEither.value0, "<p>ok</p>\n")
   assert.match(compile(source, false)[0].message, /--npm-worker/)
 })
 
-test("unannotated results flow through externs and the adapters stay private", async t => {
+test("unannotated results flow through externs without boilerplate imports and adapters stay private", async t => {
   const { cwd, write, compile, load } = workspace(t)
+  write("Control.Promise.purs", promiseModule)
+  write("Data.Either.purs", eitherModule)
   write("Inferred.purs", `module Inferred where
-import Effect (Effect)
-import JS.Npm (JSUnion, Promise)
 import npm "marked" as Marked
 sync = Marked.parse("hello", { async: false })
 later = Marked.parse("later", { async: true })
 both = Marked.parse("both", {})
 `)
   write("Consumer.purs", `module Consumer where
+import Control.Promise (Promise)
+import Data.Either (Either)
 import Effect (Effect)
-import JS.Npm (JSUnion, Promise)
 import Inferred as I
 sync :: Effect String
 sync = I.sync
 later :: Effect (Promise String)
 later = I.later
-both :: Effect (JSUnion String (Promise String))
+both :: Effect (Either String (Promise String))
 both = I.both
 `)
-  assert.deepEqual(compile(["Consumer.purs", "Inferred.purs", support], true, ["--codegen", "js,docs"]), [])
+  assert.deepEqual(compile(["Consumer.purs", "Inferred.purs", "Control.Promise.purs", "Data.Either.purs"], true, ["--codegen", "js,docs"]), [])
   const docs = readFileSync(join(cwd, "output", "Inferred", "docs.json"), "utf8")
-  assert.doesNotMatch(docs, /\$npmCall/)
+  assert.doesNotMatch(docs, /\$npmCall|\$raw_/)
   assert.deepEqual(Object.keys(await load("Inferred")), ["both", "later", "sync"])
   assert.equal(await (await load("Consumer")).later(), "<p>later</p>\n")
 })
@@ -403,7 +447,8 @@ run mode = observe (Lib.later(mode))
 
 saved = Lib.saved()
 `)
-  assert.deepEqual(ws.compile(["Observe.purs", join(root, "support", "JS", "Npm.purs"),
+  ws.write("Control.Promise.purs", promiseModule)
+  assert.deepEqual(ws.compile(["Observe.purs", "Control.Promise.purs",
     join(root, "support", "JS", "Npm", "Async.purs")]), [])
   const { run, saved } = await ws.load("Observe")
   assert.equal(await saved(), undefined)
@@ -452,10 +497,11 @@ test("statements, rows and promises of PureScript go through a database that is 
   `)
   // The one of the package has the same name and kind.
   write("Foreign.purs", "module Foreign where\nforeign import data Foreign :: Type\n")
+  write("Control.Promise.purs", promiseModule)
   const header = `import Prelude (Unit, bind)
+import Control.Promise (Promise)
 import Effect (Effect)
 import Foreign (Foreign)
-import JS.Npm (Promise)
 import npm "database" as Database
 `
   write("Batches.purs", `module Batches where
@@ -488,7 +534,7 @@ laterRows work = Database.waitUntil(work)
 waited :: Effect Number
 waited = Database.waited()
 `)
-  const files = name => [name, "Foreign.purs", support]
+  const files = name => [name, "Foreign.purs", "Control.Promise.purs"]
   assert.deepEqual(compile(files("Batches.purs")), [])
   const api = await load("Batches")
   assert.deepEqual(await api.run("here")([{ sql: "select ?", args: [1] }])(),
@@ -702,12 +748,15 @@ test("sharp-style default export, Buffer/Uint8Array, literal unions and optional
   write("Data.ArrayBuffer.Types.purs", arrayBufferTypes)
   write("Data.Nullable.purs", nullableModule)
   write("Data.Nullable.js", nullableJs)
+  write("Data.Maybe.purs", maybeModule)
+  write("Control.Promise.purs", promiseModule)
   write("Image.purs", `module Image where
-import Prelude (bind)
+import Prelude (bind, pure)
+import Control.Promise (Promise)
 import Data.ArrayBuffer.Types (Uint8Array)
+import Data.Maybe (Maybe, maybe)
 import Data.Nullable (Nullable)
 import Effect (Effect)
-import JS.Npm (Promise)
 import npm "sharp-like" as Sharp
 
 type Info =
@@ -717,7 +766,7 @@ type Info =
   , channels :: Number
   , size :: Number
   , premultiplied :: Boolean
-  , cropOffsetLeft :: Nullable Number
+  , cropOffsetLeft :: Maybe Number
   }
 
 resizeWithInfo :: Effect (Promise { data :: Uint8Array, info :: Info })
@@ -733,20 +782,28 @@ resizeBuffer bytes = do
   resized <- img.resize(16, 16)
   resized.toBuffer()
 
-echo :: Nullable String -> Effect (Nullable String)
+echo :: Nullable String -> Effect (Maybe String)
 echo s = Sharp.echoNull(s)
+
+echoOr :: String -> Nullable String -> Effect String
+echoOr fallback s = do
+  res <- Sharp.echoNull(s)
+  pure (maybe fallback (\\v -> v) res)
 `)
-  const files = ["Image.purs", "Data.ArrayBuffer.Types.purs", "Data.Nullable.purs", support]
+  const files = ["Image.purs", "Data.ArrayBuffer.Types.purs", "Data.Nullable.purs", "Data.Maybe.purs", "Control.Promise.purs"]
   assert.deepEqual(compile(files), [])
   const api = await load("Image")
+  const maybeMod = await load("Data.Maybe")
   const { data, info } = await api.resizeWithInfo()
   assert.ok(data instanceof Uint8Array)
   assert.deepEqual([...data], [10, 20, 30])
-  assert.deepEqual(info, { format: "webp", width: 32, height: 32, channels: 4, size: 3, premultiplied: false, cropOffsetLeft: undefined })
+  assert.deepEqual(info, { format: "webp", width: 32, height: 32, channels: 4, size: 3, premultiplied: false, cropOffsetLeft: maybeMod.Nothing.value })
   const buf = await api.resizeBuffer(new Uint8Array([1, 2]))()
   assert.ok(buf instanceof Uint8Array)
-  assert.equal(api.echo(null)(), null)
-  assert.equal(api.echo("ok")(), "ok")
+  assert.equal(api.echo(null)(), maybeMod.Nothing.value)
+  assert.equal(api.echo("ok")().value0, "ok")
+  assert.equal(api.echoOr("empty")(null)(), "empty")
+  assert.equal(api.echoOr("empty")("ok")(), "ok")
 
   // Invalid channel literal fails at compile time.
   write("BadImage.purs", `module BadImage where
@@ -754,7 +811,7 @@ import Effect (Effect)
 import npm "sharp-like" as Sharp
 bad = Sharp.default({ create: { width: 64, height: 64, channels: 5, background: "red" } })
 `)
-  const [err] = compile(["BadImage.purs", "Data.ArrayBuffer.Types.purs", "Data.Nullable.purs", support])
+  const [err] = compile(["BadImage.purs", "Data.ArrayBuffer.Types.purs", "Data.Nullable.purs", "Data.Maybe.purs", "Control.Promise.purs"])
   assert.equal(err.errorCode, "NpmImportError")
 })
 
@@ -850,11 +907,10 @@ test("bare qualified npm property-chain reads compile, copy records, and restore
     export const tag = "meta-v1"
     export const addOne = n => n + 1
   `)
-  write("Data.Nullable.purs", nullableModule)
-  write("Data.Nullable.js", nullableJs)
+  write("Data.Maybe.purs", maybeModule)
   write("Reads.purs", `module Reads where
 import Prelude (bind)
-import Data.Nullable (Nullable)
+import Data.Maybe (Maybe)
 import Effect (Effect)
 import npm "sharp-meta" as Sharp
 import npm "node:crypto" as Crypto
@@ -862,10 +918,10 @@ import npm "node:crypto" as Crypto
 sharpVersion :: Effect String
 sharpVersion = Sharp.default.versions.sharp
 
-allVersions :: Effect { sharp :: String, vips :: String, glib :: Nullable String }
+allVersions :: Effect { sharp :: String, vips :: String, glib :: Maybe String }
 allVersions = Sharp.default.versions
 
-glibVersion :: Effect (Nullable String)
+glibVersion :: Effect (Maybe String)
 glibVersion = Sharp.default.versions.glib
 
 bareTag :: Effect String
@@ -885,16 +941,17 @@ boundHandleRead = do
   svc <- Sharp.default.service
   svc.ping("hi")
 `)
-  assert.deepEqual(compile(["Reads.purs", "Data.Nullable.purs"], true, ["--codegen", "js,docs"]), [])
+  assert.deepEqual(compile(["Reads.purs", "Data.Maybe.purs"], true, ["--codegen", "js,docs"]), [])
   const docs = readFileSync(join(cwd, "output", "Reads", "docs.json"), "utf8")
-  assert.doesNotMatch(docs, /\$npmCall|\$NpmObject/)
+  assert.doesNotMatch(docs, /\$npmCall|\$NpmObject|\$raw_/)
   const api = await load("Reads")
+  const maybeMod = await load("Data.Maybe")
   assert.equal(api.sharpVersion(), "0.35.6")
   const versions = api.allVersions()
-  assert.deepEqual(versions, { sharp: "0.35.6", vips: "8.17.0", glib: undefined })
+  assert.deepEqual(versions, { sharp: "0.35.6", vips: "8.17.0", glib: maybeMod.Nothing.value })
   versions.sharp = "changed"
   assert.equal(api.allVersions().sharp, "0.35.6")
-  assert.equal(api.glibVersion(), undefined)
+  assert.equal(api.glibVersion(), maybeMod.Nothing.value)
   assert.equal(api.bareTag(), "meta-v1")
   assert.equal(api.callStillWorks(), "img:ok")
   const rsa = api.rsaPadding()
@@ -909,7 +966,7 @@ import npm "sharp-meta" as Sharp
 bad :: Effect String
 bad = Sharp.default.versions.nope
 `)
-  const [missingErr] = compile(["MissingProp.purs", "Data.Nullable.purs"])
+  const [missingErr] = compile(["MissingProp.purs", "Data.Maybe.purs"])
   assert.equal(missingErr.errorCode, "NpmImportError")
   assert.equal(missingErr.position.startLine, 5)
   assert.match(missingErr.message, /nope/)
@@ -921,7 +978,7 @@ import npm "sharp-meta" as Sharp
 bad :: Effect Int
 bad = Sharp.default.versions.sharp
 `)
-  const [typeErr] = compile(["WrongType.purs", "Data.Nullable.purs"])
+  const [typeErr] = compile(["WrongType.purs", "Data.Maybe.purs"])
   assert.equal(typeErr.errorCode, "TypesDoNotUnify")
   assert.equal(typeErr.position.startLine, 5)
   assert.doesNotMatch(typeErr.message, /\$npmCall/)
@@ -994,4 +1051,103 @@ readBytes = Buf.bytes()
   assert.equal(typeof cryptoMod.rsaPadding(), "number")
   const imageMod = await import(pathToFileURL(join(cwd, "output/Server.Image/index.js")).href)
   assert.deepEqual([...imageMod.readBytes()], [4, 5, 6])
+})
+
+test("discriminated unions, Maybe/Either/Nullable inputs, round-trips, and missing boundary packages", async t => {
+  const { cwd, write, compile, load } = workspace(t)
+  mkdirSync(join(cwd, "node_modules/native-boundary"), { recursive: true })
+  write("node_modules/native-boundary/package.json", JSON.stringify({
+    name: "native-boundary", type: "module", types: "./index.d.ts", main: "./index.js",
+  }))
+  write("node_modules/native-boundary/index.d.ts", `
+    export declare function outcome(ok: boolean): { ok: true; data: string } | { ok: false; error: string }
+    export declare function optInput(label?: string): string
+    export declare function eitherInput(value: string | number): string
+    export declare function makeNull(present: boolean): string | null
+    export declare function takeNull(value: string | null): string
+  `)
+  write("node_modules/native-boundary/index.js", `
+    export const outcome = ok => ok ? { ok: true, data: "yay", secret: 1 } : { ok: false, error: "bad", secret: 2 }
+    export const optInput = label => label === undefined ? "missing" : "got:" + label
+    export const eitherInput = value => typeof value + ":" + value
+    export const makeNull = present => present ? "yes" : null
+    export const takeNull = value => value === null ? "exact-null" : "str:" + value
+  `)
+  write("Data.Either.purs", eitherModule)
+  write("Data.Maybe.purs", maybeModule)
+  write("Data.Nullable.purs", nullableModule)
+  write("Data.Nullable.js", nullableJs)
+  write("Boundary.purs", `module Boundary where
+import Prelude (bind, pure, (<>))
+import Data.Either (Either(..))
+import Data.Maybe (Maybe(..))
+import Effect (Effect)
+import npm "native-boundary" as NB
+
+foreign import eitherInput from "native-boundary" :: Either String Number -> Effect String
+foreign import optInput from "native-boundary" :: Maybe String -> Effect String
+foreign import makeNull from "native-boundary" :: Boolean -> Effect (Maybe String)
+
+runOutcome :: Boolean -> Effect String
+runOutcome ok = do
+  res <- NB.outcome(ok)
+  pure case res of
+    Left e -> "err:" <> e.error
+    Right d -> "ok:" <> d.data
+
+directOpt :: Maybe String -> Effect String
+directOpt label = NB.optInput(label)
+
+directEither :: Either String Number -> Effect String
+directEither value = NB.eitherInput(value)
+
+roundTripNull :: Boolean -> Effect String
+roundTripNull present = do
+  v <- NB.makeNull(present)
+  NB.takeNull(v)
+`)
+  const files = ["Boundary.purs", "Data.Either.purs", "Data.Maybe.purs", "Data.Nullable.purs"]
+  assert.deepEqual(compile(files), [])
+  const api = await load("Boundary")
+  const eitherMod = await load("Data.Either")
+  const maybeMod = await load("Data.Maybe")
+  assert.equal(api.runOutcome(true)(), "ok:yay")
+  assert.equal(api.runOutcome(false)(), "err:bad")
+  assert.equal(api.optInput(maybeMod.Nothing.value)(), "missing")
+  assert.equal(api.optInput(maybeMod.Just.create("x"))(), "got:x")
+  assert.equal(api.directOpt(maybeMod.Nothing.value)(), "missing")
+  assert.equal(api.directOpt(maybeMod.Just.create("y"))(), "got:y")
+  assert.equal(api.eitherInput(eitherMod.Left.create("hi"))(), "string:hi")
+  assert.equal(api.eitherInput(eitherMod.Right.create(42))(), "number:42")
+  assert.equal(api.directEither(eitherMod.Left.create("a"))(), "string:a")
+  assert.equal(api.directEither(eitherMod.Right.create(7))(), "number:7")
+  assert.equal(api.makeNull(false)(), maybeMod.Nothing.value)
+  assert.equal(api.makeNull(true)().value0, "yes")
+  assert.equal(api.roundTripNull(false)(), "exact-null")
+  assert.equal(api.roundTripNull(true)(), "str:yes")
+
+  // Missing Control.Promise dependency gives a clear NpmImportError naming aff-promise.
+  write("MissingPromise.purs", `module MissingPromise where
+import npm "marked" as Marked
+later = Marked.parse("hi", { async: true })
+`)
+  const [missing] = compile("MissingPromise.purs")
+  assert.equal(missing.errorCode, "NpmImportError")
+  assert.match(missing.message, /Control\.Promise\.Promise/)
+  assert.match(missing.message, /aff-promise/)
+})
+
+test("--codegen corefn emits generated foreign.js and companion foreign.original.js", t => {
+  const { cwd, write, compile } = workspace(t)
+  write("CoreFnMixed.purs", `module CoreFnMixed where
+import npm "nanoid" as Id
+foreign import original :: String
+fresh = Id.nanoid(8)
+`)
+  write("CoreFnMixed.js", 'export const original = "ok";\n')
+  assert.deepEqual(compile("CoreFnMixed.purs", true, ["--codegen", "corefn"]), [])
+  assert.equal(existsSync(join(cwd, "output", "CoreFnMixed", "corefn.json")), true)
+  assert.equal(existsSync(join(cwd, "output", "CoreFnMixed", "foreign.js")), true)
+  assert.equal(existsSync(join(cwd, "output", "CoreFnMixed", "foreign.original.js")), true)
+  assert.match(readFileSync(join(cwd, "output", "CoreFnMixed", "foreign.js"), "utf8"), /foreign\.original\.js/)
 })

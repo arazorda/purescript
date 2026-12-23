@@ -13,6 +13,15 @@ function write(path: string, text: string) {
   writeFileSync(path, text)
 }
 
+const Left = <A>(value: A) => ({ tag: "Left" as const, value })
+const Right = <B>(value: B) => ({ tag: "Right" as const, value })
+const either = <A, B, C>(f: (a: A) => C) => (g: (b: B) => C) => (e: { tag: "Left", value: A } | { tag: "Right", value: B }) =>
+  e.tag === "Left" ? f(e.value) : g(e.value)
+const Nothing = { tag: "Nothing" as const }
+const Just = <A>(value: A) => ({ tag: "Just" as const, value })
+const maybe = <A, B>(b: B) => (f: (a: A) => B) => (m: { tag: "Nothing" } | { tag: "Just", value: A }) =>
+  m.tag === "Nothing" ? b : f(m.value)
+
 const call = (specifier: string) => (member: string, ...args: Arg[]): CallSpec =>
   ({ member, target: { tag: "package", specifier }, args })
 const [data, counter, hooks, lists] = [call("fixture"), call("counter"), call("hooks"), call("lists")]
@@ -68,12 +77,26 @@ function project(t: TestContext) {
     export declare function remote(flag: boolean): Promise<{ n: number }> | { n: number }
     export declare function mixed(flag: boolean): { n: number } | string
     export declare function shapesLater(flag: boolean): Promise<{ a: number } | { b: string }>
+    export declare function outcome(ok: boolean): { ok: true; data: string } | { ok: false; error: string }
+    export declare function tagged(kind: "a" | "b" | "c"): { kind: "a" | "b"; x: number } | { kind: "c"; y: string }
+    export declare function takeEither(x: string | number): string
+    export declare function takeNullOnly(x: string | null): string
+    export declare function makeNullOnly(present: boolean): string | null
+    export declare function takeUndefOnly(x?: string): string
+    export declare function makeUndefOnly(present: boolean): string | undefined
   `, `
     import { runInNewContext } from "node:vm"
     export function remote(flag) {
       return flag ? runInNewContext("Promise.resolve({ n: 2, extra: true })") : { n: 3, extra: true }
     }
     export function mixed(flag) { return flag ? { n: 1 } : "text" }
+    export function outcome(ok) { return ok ? { ok: true, data: "yes", secret: 1 } : { ok: false, error: "no", secret: 2 } }
+    export function tagged(kind) { return kind === "c" ? { kind: "c", y: "hi", secret: 1 } : { kind, x: 7, secret: 2 } }
+    export function takeEither(x) { return typeof x + ":" + x }
+    export function takeNullOnly(x) { return x === null ? "is-null" : "val:" + x }
+    export function makeNullOnly(present) { return present ? "ok" : null }
+    export function takeUndefOnly(x) { return x === undefined ? "is-undef" : "val:" + x }
+    export function makeUndefOnly(present) { return present ? "ok" : undefined }
   `)
   pkg("hooks", `
     export declare function each(label: string, f: (item: string, n: number) => void): number
@@ -157,9 +180,27 @@ function project(t: TestContext) {
       return calls.flatMap(({ member }, i) => "response" in outcomes[i]! ? [] : [member])
     },
     async load(calls: CallSpec[]) {
+      const res = await accepted(calls)
       const file = join(output, "foreign.mjs")
-      write(file, (await accepted(calls)).js)
-      return import(pathToFileURL(file).href)
+      write(file, res.js)
+      const mod = await import(pathToFileURL(file).href)
+      const helperValues = {
+        eitherOut: [Left, Right],
+        eitherIn: [either],
+        maybeOut: [Nothing, Just],
+        maybeIn: [maybe],
+      }
+      const bound: Record<string, any> = {}
+      calls.forEach((_, i) => {
+        const name = `call${i}`
+        const helpers = res.calls[i]!.helpers
+        let fn = mod[helpers.length ? `$raw_${name}` : name]
+        for (const h of helpers) {
+          for (const arg of helperValues[h]) fn = fn(arg)
+        }
+        bound[name] = fn
+      })
+      return bound
     },
   }
 }
@@ -170,6 +211,8 @@ const [foreign, uint8array, nothing]: Arg[] = [{ tag: "foreign" }, { tag: "uint8
 const items = (...items: Arg[]): Arg => ({ tag: "items", items })
 const array = (item: Arg): Arg => ({ tag: "array", item })
 const nullable = (value: Arg): Arg => ({ tag: "nullable", value })
+const maybeArg = (value: Arg): Arg => ({ tag: "maybe", value })
+const eitherArg = (left: Arg, right: Arg): Arg => ({ tag: "either", left, right })
 const promise = (value: Arg): Arg => ({ tag: "promise", value })
 const result = (call: string): Arg => ({ tag: "result", call })
 const record = (fields: Record<string, Arg>): Arg => ({ tag: "record", fields: Object.entries(fields) })
@@ -243,8 +286,9 @@ test("copies a record inside a union only when it is the record", async t => {
     { tag: "Opaque" }, { tag: "Opaque" },
   ])
   const adapter = await load(calls.slice(0, 1))
-  assert.deepEqual(adapter.call0(true)(), { n: 1 })
-  assert.equal(adapter.call0(false)(), "text")
+  assert.deepEqual(adapter.call0(true)(), Right({ n: 1 }))
+  assert.equal(adapter.call0(false)().tag, "Left")
+  assert.deepEqual(adapter.call0(false)(), Left("text"))
 })
 
 test("checks callback inputs, results and annotations against the library", async t => {
@@ -277,8 +321,10 @@ test("checks callback inputs, results and annotations against the library", asyn
 
 test("a promise from another realm keeps its branch and copies its resolved record", async t => {
   const adapter = await project(t).load([counter("remote", value("Boolean"))])
-  assert.deepEqual(await adapter.call0(true)(), { n: 2 })
-  assert.deepEqual(adapter.call0(false)(), { n: 3 })
+  const remote = adapter.call0(true)()
+  assert.equal(remote.tag, "Right")
+  assert.deepEqual(await remote.value, { n: 2 })
+  assert.deepEqual(adapter.call0(false)(), Left({ n: 3 }))
 })
 
 test("an ambient declaration cannot supply a missing runtime package", async t => {
@@ -376,33 +422,106 @@ test("an any that a call returned meets nothing but any and unknown", async t =>
     ["anything", "waitAny", "loose"])
 })
 
-test("optional fields and nullish unions map to nullable without weakening null safety", async t => {
+test("optional fields and nullish unions map to maybe without weakening null safety", async t => {
   const { accepted, rejected, load } = project(t)
   const { calls } = await accepted([
     data("maybe"),
     counter("maybe"),
     lists("maybe"),
     lists("acceptNull", nullable(value("String"))),
+    lists("acceptUndef", maybeArg(value("String"))),
     lists("acceptNullableRow", nullable(record({ tags: array(value("String")) }))),
   ])
   const [string, number] = [{ tag: "String" }, { tag: "Number" }]
   assert.deepEqual(calls.map(call => call.result), [
-    { tag: "nullable", value: string },
-    { tag: "record", fields: [["name", string], ["age", { tag: "nullable", value: number }]] },
-    { tag: "array", item: { tag: "nullable", value: string } },
+    { tag: "maybe", value: string },
+    { tag: "record", fields: [["name", string], ["age", { tag: "maybe", value: number }]] },
+    { tag: "array", item: { tag: "maybe", value: string } },
+    string,
     string,
     number,
   ])
   // PureScript Nullable can be null at runtime, so TypeScript rejects it where only undefined is allowed.
+  // PureScript Maybe passes undefined for Nothing, so TypeScript rejects it where only null is allowed.
   assert.deepEqual(await rejected([
     lists("acceptUndef", nullable(value("String"))),
+    lists("acceptNull", maybeArg(value("String"))),
     lists("text", nullable(value("String"))),
-  ]), ["acceptUndef", "text"])
+    lists("text", maybeArg(value("String"))),
+    lists("loose", maybeArg(value("String"))),
+  ]), ["acceptUndef", "acceptNull", "text", "text", "loose"])
   const adapter = await load([lists("acceptNullableRow", nullable(record({ tags: array(value("String")) })))])
   assert.equal(adapter.call0(null)(), 0)
   const tags = ["a"]
   assert.equal(adapter.call0({ tags })(), 2)
   assert.deepEqual(tags, ["a"])
+})
+
+test("discriminated record unions, Either inputs, and Maybe/Either round-trips stay sound", async t => {
+  const { accepted, rejected, load } = project(t)
+  const { calls } = await accepted([
+    counter("outcome", value("Boolean")),
+    counter("tagged", literal("a")),
+    counter("takeEither", eitherArg(value("String"), value("Number"))),
+    counter("makeNullOnly", value("Boolean")),
+    counter("takeNullOnly", result("call3")),
+    counter("takeNullOnly", { tag: "effect", call: "call3" }),
+    counter("makeUndefOnly", value("Boolean")),
+    counter("takeUndefOnly", result("call6")),
+    data("pair", value("Boolean")),
+    counter("takeEither", result("call8")),
+    counter("takeEither", { tag: "effect", call: "call8" }),
+  ])
+  assert.deepEqual(calls[0]!.result, {
+    tag: "union",
+    members: [
+      { tag: "record", fields: [["ok", { tag: "Boolean" }], ["error", { tag: "String" }]] },
+      { tag: "record", fields: [["ok", { tag: "Boolean" }], ["data", { tag: "String" }]] },
+    ],
+  })
+  assert.deepEqual(calls[1]!.result, {
+    tag: "union",
+    members: [
+      { tag: "record", fields: [["kind", { tag: "String" }], ["x", { tag: "Number" }]] },
+      { tag: "record", fields: [["kind", { tag: "String" }], ["y", { tag: "String" }]] },
+    ],
+  })
+  assert.deepEqual(await rejected([
+    lists("text", eitherArg(value("String"), value("Number"))),
+    lists("loose", eitherArg(foreign!, value("String"))),
+    lists("loose", eitherArg(value("String"), foreign!)),
+  ]), ["text", "loose", "loose"])
+  const adapter = await load([
+    counter("outcome", value("Boolean")),
+    counter("tagged", literal("a")),
+    counter("tagged", literal("b")),
+    counter("tagged", literal("c")),
+    counter("takeEither", eitherArg(value("String"), value("Number"))),
+    counter("makeNullOnly", value("Boolean")),
+    counter("takeNullOnly", result("call5")),
+    counter("takeNullOnly", { tag: "effect", call: "call5" }),
+    counter("makeUndefOnly", value("Boolean")),
+    counter("takeUndefOnly", result("call8")),
+    counter("takeUndefOnly", maybeArg(value("String"))),
+  ])
+  assert.deepEqual(adapter.call0(false)(), Left({ ok: false, error: "no" }))
+  assert.deepEqual(adapter.call0(true)(), Right({ ok: true, data: "yes" }))
+  assert.deepEqual(adapter.call1("a")(), Left({ kind: "a", x: 7 }))
+  assert.deepEqual(adapter.call2("b")(), Left({ kind: "b", x: 7 }))
+  assert.deepEqual(adapter.call3("c")(), Right({ kind: "c", y: "hi" }))
+  assert.equal(adapter.call4(Left("hi"))(), "string:hi")
+  assert.equal(adapter.call4(Right(42))(), "number:42")
+  assert.deepEqual(adapter.call5(false)(), Nothing)
+  assert.deepEqual(adapter.call5(true)(), Just("ok"))
+  // Round-tripping null-only Maybe preserves null for Nothing.
+  assert.equal(adapter.call6(Nothing)(), "is-null")
+  assert.equal(adapter.call6(Just("ok"))(), "val:ok")
+  assert.equal(adapter.call7(() => Nothing)(), "is-null")
+  // Round-tripping undefined-only Maybe preserves undefined for Nothing.
+  assert.deepEqual(adapter.call8(false)(), Nothing)
+  assert.equal(adapter.call9(Nothing)(), "is-undef")
+  assert.equal(adapter.call10(Nothing)(), "is-undef")
+  assert.equal(adapter.call10(Just("abc"))(), "val:abc")
 })
 
 test("sharp-style default export, literal unions, Buffer/Uint8Array and optional OutputInfo", async t => {
@@ -470,7 +589,8 @@ test("sharp-style default export, literal unions, Buffer/Uint8Array and optional
       }
     }
     export default function sharpLike(arg) { return new Pipeline(arg) }
-    export function bytesOrRecord(flag) { return flag ? new Uint8Array([9, 8]) : { n: 7, secret: true } }
+    import { runInNewContext } from "node:vm"
+    export function bytesOrRecord(flag) { return flag ? runInNewContext("new Uint8Array([9, 8])") : { n: 7, secret: true } }
   `)
   const sharp = call("sharp-like")
   const create = (channels: number, background: Arg) => sharp("default", record({
@@ -501,7 +621,7 @@ test("sharp-style default export, literal unions, Buffer/Uint8Array and optional
             ["channels", { tag: "Number" }],
             ["size", { tag: "Number" }],
             ["premultiplied", { tag: "Boolean" }],
-            ["cropOffsetLeft", { tag: "nullable", value: { tag: "Number" } }],
+            ["cropOffsetLeft", { tag: "maybe", value: { tag: "Number" } }],
           ],
         }],
       ],
@@ -527,12 +647,13 @@ test("sharp-style default export, literal unions, Buffer/Uint8Array and optional
   const formatted = adapter.call2(resized)("webp")()
   const resolved = await adapter.call3(formatted)({ resolveWithObject: true })()
   assert.ok(resolved.data instanceof Uint8Array)
-  assert.deepEqual(resolved.info, { format: "webp", width: 32, height: 32, channels: 4, size: 4, premultiplied: false, cropOffsetLeft: undefined })
+  assert.deepEqual(resolved.info, { format: "webp", width: 32, height: 32, channels: 4, size: 4, premultiplied: false, cropOffsetLeft: Nothing })
   assert.ok((await adapter.call4(formatted)()) instanceof Uint8Array)
   const u8 = adapter.call6(true)()
-  assert.ok(u8 instanceof Uint8Array)
-  assert.deepEqual([...u8], [9, 8])
-  assert.deepEqual(adapter.call6(false)(), { n: 7 })
+  assert.equal(u8.tag, "Left")
+  assert.equal(Object.prototype.toString.call(u8.value), "[object Uint8Array]")
+  assert.deepEqual([...u8.value], [9, 8])
+  assert.deepEqual(adapter.call6(false)(), Right({ n: 7 }))
 })
 
 test("node:crypto built-in functions check against @types/node and execute", async t => {
@@ -585,8 +706,8 @@ test("arrays and settled values are copied both ways", async t => {
   assert.equal(adapter.call1(rows)(), 2)
   assert.deepEqual(rows, [{ id: 1, tags: ["a"] }])
   assert.deepEqual(adapter.call0(), rows)
-  assert.equal(adapter.call2(true)(), "text")
-  assert.deepEqual(adapter.call2(false)(), ["list"])
+  assert.deepEqual(adapter.call2(true)(), Left("text"))
+  assert.deepEqual(adapter.call2(false)(), Right(["list"]))
   const arg = new Date(0)
   const { items: sent, mode } = await adapter.call3([{ sql: "a", args: [1, arg] }])("write")()
   assert.deepEqual([sent[0].sql, mode], ["a", "write"])
@@ -658,10 +779,10 @@ test("property-chain and bare value reads check against TypeScript and copy reco
       fields: [
         ["sharp", { tag: "String" }],
         ["vips", { tag: "String" }],
-        ["glib", { tag: "nullable", value: { tag: "String" } }],
+        ["glib", { tag: "maybe", value: { tag: "String" } }],
       ],
     },
-    { tag: "nullable", value: { tag: "String" } },
+    { tag: "maybe", value: { tag: "String" } },
     { tag: "Number" },
     { tag: "Boolean" },
     { tag: "String" },
@@ -677,10 +798,10 @@ test("property-chain and bare value reads check against TypeScript and copy reco
   assert.equal(adapter.call0(), "0.35.6")
   // Records are copied without undeclared fields.
   const versions = adapter.call1()
-  assert.deepEqual(versions, { sharp: "0.35.6", vips: "8.17.0", glib: undefined })
+  assert.deepEqual(versions, { sharp: "0.35.6", vips: "8.17.0", glib: Nothing })
   versions.sharp = "mutated"
   assert.equal(adapter.call1().sharp, "0.35.6")
-  assert.equal(adapter.call2(), undefined)
+  assert.deepEqual(adapter.call2(), Nothing)
   assert.equal(adapter.call3(), 42)
   assert.equal(adapter.call4(), true)
   assert.equal(adapter.call5(), "safe")

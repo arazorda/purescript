@@ -34,6 +34,9 @@ for (let run = 1; run <= runs; run++) {
   write("node_modules/bench-fixture/index.js", 'export const label = id => "id:" + id')
   write(types, declaration)
   for (const name of ["Example", "Direct", "Schema", "Callbacks"]) copyFileSync(join(root, "native", name + ".purs"), join(cwd, name + ".purs"))
+  write("Control.Promise.purs", "module Control.Promise where\nforeign import data Promise :: Type -> Type\ntype role Promise representational\n")
+  write("Data.Either.purs", "module Data.Either where\ndata Either a b = Left a | Right b\neither :: forall a b c. (a -> c) -> (b -> c) -> Either a b -> c\neither f _ (Left a) = f a\neither _ g (Right b) = g b\n")
+  write("Data.Maybe.purs", "module Data.Maybe where\ndata Maybe a = Nothing | Just a\nmaybe :: forall a b. b -> (a -> b) -> Maybe a -> b\nmaybe b _ Nothing = b\nmaybe _ f (Just a) = f a\n")
   write("Bench.purs", `module Bench where
 import Effect (Effect)
 import npm "bench-fixture" as Fixture
@@ -44,7 +47,7 @@ labelOf n = Fixture.label(n)
     if (edit) write(...edit)
     const started = performance.now()
     const { stdout, stderr } = spawnSync(purs, ["compile", "--json-errors", "--npm-worker", join(root, "worker.ts"),
-      "*.purs", join(root, "support/**/*.purs"), ...dependencies], { cwd, encoding: "utf8" })
+      "*.purs", ...dependencies], { cwd, encoding: "utf8" })
     times.push(performance.now() - started)
     assert.equal(JSON.parse(stdout).errors.length, errors, stdout + stderr)
   }

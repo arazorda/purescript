@@ -1,8 +1,8 @@
 module JS.Npm.Async (Reason, attempt, observe) where
 
+import Control.Promise (Promise)
 import Data.Unit (Unit)
 import Effect (Effect)
-import JS.Npm (Promise)
 
 -- JavaScript can throw or reject with any value, including null.
 foreign import data Reason :: Type

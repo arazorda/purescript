@@ -18,7 +18,7 @@ import Data.Text qualified as Text
 import Language.PureScript qualified as P
 import Language.PureScript.Make (ffiCodegen')
 import Language.PureScript.Make.Cache (CacheInfo(..), normaliseForCache)
-import Language.PureScript.Make.Npm (hasNpmImports)
+import Language.PureScript.Make.Npm (hasNpmImports, implicitBoundaryModules)
 import Language.PureScript.CST qualified as CST
 
 import Language.PureScript.Ide.Error (IdeError(..))
@@ -211,8 +211,14 @@ sortExterns
   -> ModuleMap P.ExternsFile
   -> m [P.ExternsFile]
 sortExterns m ex = do
+  let available = M.keysSet ex
+      sig m' =
+        let s = P.moduleSignature m'
+            existing = S.fromList (map fst (P.sigImports s))
+            implicit = [imp | imp <- implicitBoundaryModules available m', S.notMember imp existing]
+        in s { P.sigImports = P.sigImports s <> map (, P.sigSourceSpan s) implicit }
   sorted' <- runExceptT
-           . P.sortModules P.Transitive P.moduleSignature
+           . P.sortModules P.Transitive sig
            . (:) m
            . map mkShallowModule
            . M.elems

@@ -4,8 +4,10 @@ export type Request =
   | { tag: "check", directory: string, sourceDirectory?: string, calls: Call[] }
   | { tag: "symbols", directory: string, sourceDirectory?: string, specifier: string, prefix: string }
 
+export type Helper = "eitherOut" | "eitherIn" | "maybeOut" | "maybeIn"
+
 export type Response = Checked | Failed | { tag: "symbols", symbols: NpmSymbol[] }
-export interface Checked { tag: "checked", js: string, calls: { result: Type, callbacks: (JSPrimitive[] | null)[] }[] }
+export interface Checked { tag: "checked", js: string, calls: { result: Type, callbacks: (JSPrimitive[] | null)[], helpers: Helper[] }[] }
 export interface Failed { tag: "failed", errors: { call: number, message: string }[] }
 
 // The adapter exports each call or read as its binding. Later calls refer to it.
@@ -23,9 +25,11 @@ export type Arg =
   | { tag: "literal", value: boolean | number | string }
   | { tag: "record", fields: [name: string, field: Arg][] }
   | { tag: "items", items: Arg[] }
-  // An array of unknown length, a nullable value, and a promise of something or of nothing.
+  // An array of unknown length, optional/nullable/either values, and a promise of something or of nothing.
   | { tag: "array", item: Arg }
   | { tag: "nullable", value: Arg }
+  | { tag: "maybe", value: Arg }
+  | { tag: "either", left: Arg, right: Arg }
   | { tag: "promise", value: Arg | null }
   | { tag: "uint8array" }
   | { tag: "foreign" }
@@ -37,7 +41,7 @@ export type Output = { tag: "value", type: Primitive } | { tag: "unit" } | { tag
 
 export type Type =
   | { tag: JSPrimitive | "Unit" | "Uint8Array" | "Foreign" | "Opaque" }
-  | { tag: "nullable", value: Type }
+  | { tag: "maybe", value: Type }
   | { tag: "promise", value: Type }
   | { tag: "array", item: Type }
   | { tag: "union", members: [Type, Type] }

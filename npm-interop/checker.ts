@@ -1,9 +1,38 @@
 import ts from "typescript"
 import type { Inputs } from "./cache.ts"
 import { messageOf, type NpmProject, packageProblem, resolveAtRuntime } from "./project.ts"
-import type { Arg, Call, Checked, Failed, JSPrimitive, Output, Type } from "./protocol.ts"
+import type { Arg, Call, Checked, Failed, Helper, JSPrimitive, Output, Type } from "./protocol.ts"
 
 const primitives = { Int: "number", Number: "number", String: "string", Boolean: "boolean" } as const
+const helperOrder: Helper[] = ["eitherOut", "eitherIn", "maybeOut", "maybeIn"]
+const helperParams: Record<Helper, string> = {
+  eitherOut: "$left => $right => ",
+  eitherIn: "$either => ",
+  maybeOut: "$nothing => $just => ",
+  maybeIn: "$maybe => ",
+}
+
+type PrimitiveLiteral = string | number | boolean
+type Discriminant = { field: string, leftValues: PrimitiveLiteral[] }
+type InternalType =
+  | { tag: JSPrimitive | "Unit" | "Uint8Array" | "Foreign" | "Opaque" }
+  | { tag: "maybe", value: InternalType, absent: "null" | "undefined" }
+  | { tag: "promise", value: InternalType }
+  | { tag: "array", item: InternalType }
+  | { tag: "union", members: [InternalType, InternalType], discriminant?: Discriminant }
+  | { tag: "record", fields: [name: string, field: InternalType][] }
+
+function wireType(type: InternalType): Type {
+  switch (type.tag) {
+    case "maybe": return { tag: "maybe", value: wireType(type.value) }
+    case "promise": return { tag: "promise", value: wireType(type.value) }
+    case "array": return { tag: "array", item: wireType(type.item) }
+    case "union": return { tag: "union", members: [wireType(type.members[0]), wireType(type.members[1])] }
+    case "record": return { tag: "record", fields: type.fields.map(([name, field]) => [name, wireType(field)]) }
+    default: return type
+  }
+}
+
 const object = (fields: [name: string, value: string][]) =>
   // A computed key also makes "__proto__" an ordinary field.
   `{ ${fields.map(([name, value]) => `[${JSON.stringify(name)}]: ${value}`).join(", ")} }`
@@ -31,6 +60,8 @@ function typedArg(arg: Arg): string {
     // The item meets its declaration like a literal, but no tuple accepts this.
     case "array": return `isFinite(0) ? [] : [${typedArg(arg.item)}, ...(null! as never[])]`
     case "nullable": return `isFinite(0) ? null : ${typedArg(arg.value)}`
+    case "maybe": return `isFinite(0) ? undefined : ${typedArg(arg.value)}`
+    case "either": return `isFinite(0) ? ${typedArg(arg.left)} : ${typedArg(arg.right)}`
     case "promise": return arg.value ? `Promise.resolve(${typedArg(arg.value)})` : "(null! as Promise<void>)"
     case "uint8array": return "(null! as Uint8Array)"
     case "foreign": return "(null! as unknown)"
@@ -50,35 +81,59 @@ function typedOutput(output: Output): string {
   }
 }
 
-function adapter(item: Call, i: number, results: ReadonlyMap<string, Type>): string {
+function adapter(item: Call, i: number, results: ReadonlyMap<string, InternalType>): { js: string, helpers: Helper[] } {
+  const needed = new Set<Helper>()
   if (item.kind === "read") {
-    const value = copy(results.get(item.binding)!, `$target${i}${propertyAccess(item.path)}`)
-    return `import { ${item.member} as $target${i} } from ${JSON.stringify(item.target.specifier)}\n\
-const $adapter${i} = () => ${value}
-export { $adapter${i} as ${item.binding} }
-`
+    const value = fromJS(results.get(item.binding)!, `$target${i}${propertyAccess(item.path)}`, needed)
+    const helpers = helperOrder.filter(h => needed.has(h))
+    const prefix = helpers.map(h => helperParams[h]).join("")
+    const exportName = helpers.length ? `$raw_${item.binding}` : item.binding
+    return {
+      helpers,
+      js: `import { ${item.member} as $target${i} } from ${JSON.stringify(item.target.specifier)}\n\
+const $adapter${i} = ${prefix}() => ${value}
+export { $adapter${i} as ${exportName} }
+`,
+    }
   }
   const { binding, member, target, args } = item
   const method = target.tag === "result"
-  const values = args.map((arg, j) => runtimeArg(arg, `a${j}`, results)).join(", ")
-  const call = copy(results.get(binding)!, `${method ? `self.${member}` : `$target${i}`}(${values})`)
-  return `${method ? "" : `import { ${member} as $target${i} } from ${JSON.stringify(target.specifier)}\n`}\
-const $adapter${i} = ${method ? "self => " : ""}${args.map((_, j) => `a${j} => `).join("")}() => ${call}
-export { $adapter${i} as ${binding} }
-`
+  const values = args.map((arg, j) => runtimeArg(arg, `a${j}`, results, needed)).join(", ")
+  const call = fromJS(results.get(binding)!, `${method ? `self.${member}` : `$target${i}`}(${values})`, needed)
+  const helpers = helperOrder.filter(h => needed.has(h))
+  const prefix = helpers.map(h => helperParams[h]).join("")
+  const exportName = helpers.length ? `$raw_${binding}` : binding
+  return {
+    helpers,
+    js: `${method ? "" : `import { ${member} as $target${i} } from ${JSON.stringify(target.specifier)}\n`}\
+const $adapter${i} = ${prefix}${method ? "self => " : ""}${args.map((_, j) => `a${j} => `).join("")}() => ${call}
+export { $adapter${i} as ${exportName} }
+`,
+  }
 }
 
 // JavaScript evaluates these in source order, once per run of the effect.
-function runtimeArg(arg: Arg, path: string, results: ReadonlyMap<string, Type>): string {
+function runtimeArg(arg: Arg, path: string, results: ReadonlyMap<string, InternalType>, helpers: Set<Helper>): string {
   switch (arg.tag) {
     case "value": case "literal": case "uint8array": case "foreign": return path
-    case "record": return object(arg.fields.map(([name, field]) => [name, runtimeArg(field, `${path}[${JSON.stringify(name)}]`, results)]))
-    case "items": return `[${arg.items.map((item, i) => runtimeArg(item, `${path}[${i}]`, results)).join(", ")}]`
-    case "array": return copyItems(path, runtimeArg(arg.item, "v", results))
-    case "nullable": return copyNullable(path, runtimeArg(arg.value, "v", results))
-    case "promise": return arg.value ? copySettled(path, runtimeArg(arg.value, "v", results)) : path
-    case "result": return copy(results.get(arg.call)!, path)
-    case "effect": return `${path}()`
+    case "record": return object(arg.fields.map(([name, field]) => [name, runtimeArg(field, `${path}[${JSON.stringify(name)}]`, results, helpers)]))
+    case "items": return `[${arg.items.map((item, i) => runtimeArg(item, `${path}[${i}]`, results, helpers)).join(", ")}]`
+    case "array": return copyItems(path, runtimeArg(arg.item, "v", results, helpers))
+    case "nullable": return copyNullable(path, runtimeArg(arg.value, "v", results, helpers))
+    case "maybe": {
+      helpers.add("maybeIn")
+      const inner = runtimeArg(arg.value, "v", results, helpers)
+      return `$maybe(undefined)(v => (${inner}))(${path})`
+    }
+    case "either": {
+      helpers.add("eitherIn")
+      const left = runtimeArg(arg.left, "v", results, helpers)
+      const right = runtimeArg(arg.right, "v", results, helpers)
+      return `$either(v => (${left}))(v => (${right}))(${path})`
+    }
+    case "promise": return arg.value ? copySettled(path, runtimeArg(arg.value, "v", results, helpers)) : path
+    case "result": return toJS(results.get(arg.call)!, path, helpers)
+    case "effect": return toJS(results.get(arg.call)!, `${path}()`, helpers)
     case "callback": {
       const inputs = arg.inputs.map((_, i) => `x${i}`)
       return `(${inputs.join(", ")}) => ${path}${inputs.map(x => `(${x})`).join("") || "()"}${arg.effect ? "()" : ""}`
@@ -90,23 +145,69 @@ const copyItems = (array: string, item: string) => `Array.from(${array}${item ==
 const copyNullable = (value: string, inner: string) => inner === "v" ? value : `(v => v == null ? v : ${inner})(${value})`
 const copySettled = (promise: string, value: string) => value === "v" ? promise : `${promise}.then(v => (${value}))`
 
-// PureScript data is immutable. An array or record crosses the boundary as a
-// new object with its known fields, while an opaque, binary or foreign value
-// keeps its identity.
-function copy(type: Type, value: string): string {
+function branchTest(type: Extract<InternalType, { tag: "union" }>): string {
+  if (type.discriminant) {
+    const access = `v[${JSON.stringify(type.discriminant.field)}]`
+    return type.discriminant.leftValues.map(lit => `${access} === ${JSON.stringify(lit)}`).join(" || ")
+  }
+  switch (type.members[0].tag) {
+    case "String": return 'typeof v === "string"'
+    case "Number": return 'typeof v === "number"'
+    case "Boolean": return 'typeof v === "boolean"'
+    case "Uint8Array": return 'ArrayBuffer.isView(v) && Object.prototype.toString.call(v) === "[object Uint8Array]"'
+    case "array": return "Array.isArray(v)"
+    // In `alternatives`, only "promise" follows "record".
+    case "record": return 'typeof v?.then !== "function"'
+    default: return "false"
+  }
+}
+
+// Convert a JavaScript value to PureScript: copy arrays and closed records so
+// PureScript data stays immutable, wrap nullish values in Maybe, and tag unions
+// with Either constructors supplied by the PureScript module.
+function fromJS(type: InternalType, value: string, helpers: Set<Helper>): string {
   switch (type.tag) {
-    case "record": return `(v => (${object(type.fields.map(([name, field]) => [name, copy(field, `v[${JSON.stringify(name)}]`)]))}))(${value})`
-    case "array": return copyItems(value, copy(type.item, "v"))
-    case "nullable": return copyNullable(value, copy(type.value, "v"))
-    case "promise": return copySettled(value, copy(type.value, "v"))
+    case "record": return `(v => (${object(type.fields.map(([name, field]) => [name, fromJS(field, `v[${JSON.stringify(name)}]`, helpers)]))}))(${value})`
+    case "array": return copyItems(value, fromJS(type.item, "v", helpers))
+    case "maybe": {
+      helpers.add("maybeOut")
+      const inner = fromJS(type.value, "v", helpers)
+      return `(v => v == null ? $nothing : $just(${inner}))(${value})`
+    }
+    case "promise": return copySettled(value, fromJS(type.value, "v", helpers))
     case "union": {
-      const member = (tag: Type["tag"]) => copy(type.members.find(member => member.tag === tag) ?? { tag: "Opaque" }, "v")
-      const [array, record, promise] = [member("array"), member("record"), member("promise")]
-      return array === "v" && record === "v" && promise === "v" ? value
-        : `(v => Array.isArray(v) ? ${array} : typeof v?.then === "function" ? ${promise} : typeof v === "object" && v !== null && !ArrayBuffer.isView(v) ? ${record} : v)(${value})`
+      helpers.add("eitherOut")
+      const [first, second] = type.members
+      const left = fromJS(first, "v", helpers)
+      const right = fromJS(second, "v", helpers)
+      return `(v => (${branchTest(type)}) ? $left(${left}) : $right(${right}))(${value})`
     }
     // A void function may still return a value.
     case "Unit": return `void ${value}`
+    default: return value
+  }
+}
+
+// Convert a PureScript value returned by an earlier call back to JavaScript:
+// copy arrays and closed records and unwrap Maybe/Either back to JS values.
+function toJS(type: InternalType, value: string, helpers: Set<Helper>): string {
+  switch (type.tag) {
+    case "record": return `(v => (${object(type.fields.map(([name, field]) => [name, toJS(field, `v[${JSON.stringify(name)}]`, helpers)]))}))(${value})`
+    case "array": return copyItems(value, toJS(type.item, "v", helpers))
+    case "maybe": {
+      helpers.add("maybeIn")
+      const absent = type.absent === "null" ? "null" : "undefined"
+      const inner = toJS(type.value, "v", helpers)
+      return `$maybe(${absent})(v => (${inner}))(${value})`
+    }
+    case "promise": return copySettled(value, toJS(type.value, "v", helpers))
+    case "union": {
+      helpers.add("eitherIn")
+      const [first, second] = type.members
+      const left = toJS(first, "v", helpers)
+      const right = toJS(second, "v", helpers)
+      return `$either(v => (${left}))(v => (${right}))(${value})`
+    }
     default: return value
   }
 }
@@ -138,8 +239,8 @@ export async function check(project: NpmProject, directory: string, calls: Call[
     })
   }
 
-  const results = new Map<string, Type>()
-  const checked: Checked["calls"] = []
+  const results = new Map<string, InternalType>()
+  const partial: { result: Type, callbacks: (JSPrimitive[] | null)[] }[] = []
   source.statements.filter(ts.isVariableStatement).forEach((statement, i) => {
     const item = calls[i]!
     const expression = statement.declarationList.declarations[0]!.initializer!
@@ -168,13 +269,18 @@ export async function check(project: NpmProject, directory: string, calls: Call[
     }
     const type = checker.getTypeAtLocation(expression)
     const result = describe(type, checker) ?? (isHandle(type, checker) ? { tag: "Opaque" as const } : undefined)
-    if (!result) return fail(`Unsupported result type '${checker.typeToString(type)}'. Expected a primitive, Uint8Array, nullable, array or closed record of data, promise, any, a union of two of these, or a library object`)
+    if (!result) return fail(`Unsupported result type '${checker.typeToString(type)}'. Expected a primitive, Uint8Array, optional/nullable, array or closed record of data, promise, any, a runtime-distinguishable union of two of these, or a library object`)
     results.set(item.binding, result)
-    checked.push({ result, callbacks })
+    partial.push({ result: wireType(result), callbacks })
   })
   if (errors.length) return { tag: "failed", errors }
+  const emitted = calls.map((call, i) => adapter(call, i, results))
   return {
-    response: { tag: "checked", js: calls.map((call, i) => adapter(call, i, results)).join(""), calls: checked },
+    response: {
+      tag: "checked",
+      js: emitted.map(e => e.js).join(""),
+      calls: partial.map((entry, i) => ({ ...entry, helpers: emitted[i]!.helpers })),
+    },
     inputs: { reads, packages },
   }
 }
@@ -185,7 +291,12 @@ const isForeign = (type: ts.Type) => !!(type.flags & (ts.TypeFlags.Any | ts.Type
 // Strict TypeScript still lets anything meet any, declared or inferred. Literals
 // are compared by their parts, where TypeScript knows what each one meets.
 function isVerified(argument: ts.Expression, checker: ts.TypeChecker): boolean {
-  if (ts.isConditionalExpression(argument)) return isVerified(argument.whenFalse, checker)
+  if (ts.isConditionalExpression(argument)) {
+    const synthetic = ts.isArrayLiteralExpression(argument.whenTrue) && !argument.whenTrue.elements.length ||
+      argument.whenTrue.kind === ts.SyntaxKind.NullKeyword ||
+      ts.isIdentifier(argument.whenTrue) && argument.whenTrue.text === "undefined"
+    return (synthetic || isVerified(argument.whenTrue, checker)) && isVerified(argument.whenFalse, checker)
+  }
   const expected = checker.getContextualType(argument)
   if (!expected || !isAny(expected)) {
     if (ts.isObjectLiteralExpression(argument)) {
@@ -271,23 +382,96 @@ function hasBehaviour(type: ts.Type, checker: ts.TypeChecker): boolean {
       checker.getNonNullableType(checker.getTypeOfSymbol(property)).getCallSignatures().length)
 }
 
+function literalsOf(type: ts.Type, checker: ts.TypeChecker): PrimitiveLiteral[] | undefined {
+  if (type.isStringLiteral()) return [type.value]
+  if (type.isNumberLiteral()) return Number.isNaN(type.value) ? undefined : [type.value]
+  if (type.flags & ts.TypeFlags.BooleanLiteral) {
+    const text = checker.typeToString(type)
+    if (text === "true") return [true]
+    if (text === "false") return [false]
+    return undefined
+  }
+  if (type.isUnion()) {
+    const out: PrimitiveLiteral[] = []
+    for (const part of type.types) {
+      const lits = literalsOf(part, checker)
+      if (!lits) return undefined
+      for (const lit of lits) if (!out.includes(lit)) out.push(lit)
+    }
+    return out.length ? out : undefined
+  }
+  return undefined
+}
+
+const compareJson = (x: PrimitiveLiteral, y: PrimitiveLiteral) => {
+  const a = JSON.stringify(x), b = JSON.stringify(y)
+  return a < b ? -1 : a > b ? 1 : 0
+}
+
+function findDiscriminant(
+  sourcesA: ts.Type[],
+  sourcesB: ts.Type[],
+  checker: ts.TypeChecker,
+): { field: string, leftValues: PrimitiveLiteral[], swap: boolean } | undefined {
+  const common = sourcesA[0]!.getProperties()
+    .map(p => p.name)
+    .filter(name =>
+      [...sourcesA, ...sourcesB].every(t => {
+        const prop = t.getProperty(name)
+        return prop && !(prop.flags & ts.SymbolFlags.Optional)
+      }))
+    .sort()
+  for (const field of common) {
+    const collect = (sources: ts.Type[]): PrimitiveLiteral[] | undefined => {
+      const all: PrimitiveLiteral[] = []
+      for (const src of sources) {
+        const lits = literalsOf(checker.getTypeOfSymbol(src.getProperty(field)!), checker)
+        if (!lits) return undefined
+        for (const lit of lits) if (!all.includes(lit)) all.push(lit)
+      }
+      return all.length ? all : undefined
+    }
+    const litsA = collect(sourcesA)
+    const litsB = collect(sourcesB)
+    if (!litsA || !litsB || litsA.some(x => litsB.includes(x))) continue
+    const sortedA = [...litsA].sort(compareJson)
+    const sortedB = [...litsB].sort(compareJson)
+    const swap = compareJson(sortedB[0]!, sortedA[0]!) < 0
+    return { field, leftValues: swap ? sortedB : sortedA, swap }
+  }
+  return undefined
+}
+
 // Members of a union in this order, so its PureScript type is stable.
-const alternatives: Type["tag"][] = ["String", "Number", "Boolean", "Uint8Array", "array", "record", "promise"]
+const alternatives: InternalType["tag"][] = ["String", "Number", "Boolean", "Uint8Array", "array", "record", "promise"]
 
 // Data in terms PureScript can represent. A JS number never becomes an Int.
-function describe(type: ts.Type, checker: ts.TypeChecker, seen: ts.Type[] = []): Type | undefined {
+function describe(type: ts.Type, checker: ts.TypeChecker, seen: ts.Type[] = []): InternalType | undefined {
   const inner = (part: ts.Type) => describe(part, checker, [...seen, type])
-  const combine = (parts: ts.Type[]): Type | undefined => {
-    const members: Type[] = []
+  const combine = (parts: ts.Type[]): InternalType | undefined => {
+    const entries: { member: InternalType, sources: ts.Type[] }[] = []
     for (const part of parts) {
       const member = inner(part)
       if (!member || !alternatives.includes(member.tag)) return undefined
-      if (!members.some(known => JSON.stringify(known) === JSON.stringify(member))) members.push(member)
+      const key = JSON.stringify(member)
+      const existing = entries.find(e => JSON.stringify(e.member) === key)
+      if (existing) existing.sources.push(part)
+      else entries.push({ member, sources: [part] })
     }
-    members.sort((a, b) => alternatives.indexOf(a.tag) - alternatives.indexOf(b.tag))
-    const [first, second, third] = members
-    if (!first || !second) return first
-    return third || first.tag === second.tag ? undefined : { tag: "union", members: [first, second] }
+    if (!entries.length) return undefined
+    if (entries.length === 1) return entries[0]!.member
+    if (entries.length > 2) return undefined
+    const [a, b] = entries as [typeof entries[number], typeof entries[number]]
+    if (a.member.tag === "record" && b.member.tag === "record") {
+      const disc = findDiscriminant(a.sources, b.sources, checker)
+      if (!disc) return undefined
+      return disc.swap
+        ? { tag: "union", members: [b.member, a.member], discriminant: { field: disc.field, leftValues: disc.leftValues } }
+        : { tag: "union", members: [a.member, b.member], discriminant: { field: disc.field, leftValues: disc.leftValues } }
+    }
+    if (a.member.tag === b.member.tag) return undefined
+    const ordered = [a.member, b.member].sort((x, y) => alternatives.indexOf(x.tag) - alternatives.indexOf(y.tag)) as [InternalType, InternalType]
+    return { tag: "union", members: ordered }
   }
   if (seen.includes(type)) return undefined
   if (isForeign(type)) return { tag: "Foreign" }
@@ -302,8 +486,9 @@ function describe(type: ts.Type, checker: ts.TypeChecker, seen: ts.Type[] = []):
     if (present.length < type.types.length) {
       if (!present.length) return undefined
       const value = present.length === 1 ? inner(present[0]!) : combine(present)
-      if (!value || value.tag === "Unit" || value.tag === "Foreign" || value.tag === "nullable") return undefined
-      return { tag: "nullable", value }
+      if (!value || value.tag === "Unit" || value.tag === "Foreign" || value.tag === "maybe") return undefined
+      const hasUndefined = type.types.some(part => !!(part.flags & ts.TypeFlags.Undefined))
+      return { tag: "maybe", value, absent: hasUndefined ? "undefined" : "null" }
     }
     return combine(type.types)
   }
@@ -320,13 +505,13 @@ function describe(type: ts.Type, checker: ts.TypeChecker, seen: ts.Type[] = []):
   }
   const properties = type.getProperties()
   if (!properties.length || hasBehaviour(type, checker) || checker.getIndexInfosOfType(type).length) return undefined
-  const fields: [string, Type][] = []
+  const fields: [string, InternalType][] = []
   for (const property of properties) {
     const raw = inner(checker.getTypeOfSymbol(property))
     if (!raw) return undefined
     const optional = !!(property.flags & ts.SymbolFlags.Optional)
-    const field = optional && raw.tag !== "nullable" && raw.tag !== "Foreign" && raw.tag !== "Unit"
-      ? { tag: "nullable" as const, value: raw } : raw
+    const field = optional && raw.tag !== "maybe" && raw.tag !== "Foreign" && raw.tag !== "Unit"
+      ? { tag: "maybe" as const, value: raw, absent: "undefined" as const } : raw
     fields.push([property.name, field])
   }
   return { tag: "record", fields }

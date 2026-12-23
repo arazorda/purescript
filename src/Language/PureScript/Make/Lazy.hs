@@ -29,7 +29,7 @@ import Language.PureScript.Crash (internalError)
 import Language.PureScript.Environment (Environment(..))
 import Language.PureScript.Errors (MultipleErrors, SimpleErrorMessage(..), errorMessage', parU)
 import Language.PureScript.Linter.Imports (UsedImports)
-import Language.PureScript.Make.Npm (effectType, promiseType, supportImports)
+import Language.PureScript.Make.Npm (checkBoundaryTypes, effectType, promiseType, supportImports)
 import Language.PureScript.Names (Ident(..), ModuleName(..), Name(..), Qualified(..), QualifiedBy(..), pattern ByNullSourcePos, runIdent, runModuleName)
 import Language.PureScript.Sugar.Names.Env (Exports(..))
 import Language.PureScript.Types (Type(..), srcTypeApp, srcTypeVar)
@@ -69,17 +69,21 @@ lazyNames :: [LazyValue] -> M.Map Ident Ident
 lazyNames values = M.fromList [(v.binding, Ident $ runModuleName v.alias <> "." <> runIdent v.value) | v <- values]
 
 -- | Give each loader its type, after name resolution. Returns the module with
--- the loaders to emit and the imports they need.
+-- the loaders to emit, the imports they need, and the boundary modules used.
 resolveLazyImports
   :: MonadError MultipleErrors m
-  => M.Map ModuleName Exports -> Environment -> [LazyValue] -> Module -> m (Module, Maybe Text, UsedImports)
-resolveLazyImports _ _ [] m = pure (m, Nothing, M.empty)
+  => M.Map ModuleName Exports -> Environment -> [LazyValue] -> Module -> m (Module, Maybe Text, UsedImports, S.Set ModuleName)
+resolveLazyImports _ _ [] m = pure (m, Nothing, M.empty, S.empty)
 resolveLazyImports exports env values (Module ss comments mn ds exps) = do
-  types <- M.fromList <$> parU values (\v -> (v.binding,) <$> loaderType v)
+  types <- M.fromList <$> parU values (\v -> do
+    ty <- loaderType v
+    checkBoundaryTypes env v.site (srcTypeApp effectType (srcTypeApp promiseType (srcTypeVar "a"))) []
+    pure (v.binding, ty))
   let typed (ExternDeclaration ann name _ LazyLoader) = ExternDeclaration ann name (types M.! name) LazyLoader
       typed d = d
       used = M.fromListWith (<>) [(v.from, [Qualified (ByModuleName v.alias) (IdentName v.value)]) | v <- values]
-  pure (Module ss comments mn (map typed ds) (filter visible <$> exps), Just (foldMap loader values), M.unionWith (<>) used (supportImports ds))
+      boundary = S.fromList [ModuleName "Effect", ModuleName "Control.Promise"]
+  pure (Module ss comments mn (map typed ds) (filter visible <$> exps), Just (foldMap loader values), M.unionWith (<>) used (supportImports boundary ds), boundary)
   where
   -- A module without an export list exports every declaration.
   visible = \case

@@ -13,6 +13,9 @@ module Language.PureScript.Make.Npm
   , promiseType
   , supportImports
   , hasNpmImports
+  , hasLazyImports
+  , implicitBoundaryModules
+  , checkBoundaryTypes
   ) where
 
 import Prelude
@@ -21,24 +24,25 @@ import Control.Applicative ((<|>))
 import Control.Monad (foldM, unless, zipWithM_)
 import Control.Monad.Error.Class (MonadError(..))
 import Control.Monad.State.Strict (StateT, runStateT, state)
-import Data.Aeson ((.=), (.:))
+import Data.Aeson ((.=), (.:), (.:?), (.!=))
 import Data.Aeson qualified as A
 import Data.Aeson.Types qualified as Aeson
 import Data.Bifunctor (first)
+import Data.Foldable (for_)
 import Data.List (elemIndex)
 import Data.Map qualified as M
 import Data.Set qualified as S
 import Data.Text (Text)
 import Data.Text qualified as T
 import Language.PureScript.AST
-import Language.PureScript.Environment (function, kindType, tyArray, tyBoolean, tyFunction, tyInt, tyNumber, tyRecord, tyString)
+import Language.PureScript.Environment (Environment(..), NameKind(..), function, kindType, tyArray, tyBoolean, tyFunction, tyInt, tyNumber, tyRecord, tyString)
 import Language.PureScript.Errors (ErrorMessage(..), MultipleErrors, SimpleErrorMessage(..), errorMessage', onErrorMessages, parU)
 import Language.PureScript.Label (Label(..))
 import Language.PureScript.Linter.Imports (UsedImports)
-import Language.PureScript.Names (Ident(..), ModuleName(..), Name(..), ProperName(..), Qualified(..), QualifiedBy(..), pattern ByNullSourcePos, runIdent, runModuleName)
+import Language.PureScript.Names (Ident(..), ModuleName(..), Name(..), ProperName(..), Qualified(..), QualifiedBy(..), pattern ByNullSourcePos, runIdent, runModuleName, runProperName)
 import Language.PureScript.PSString (PSString, decodeString, mkString)
 import Language.PureScript.Pretty.Types (prettyPrintType)
-import Language.PureScript.Types (RowListItem(..), SourceType, Type(..), everywhereOnTypes, isREmpty, quantify, rowFromList, rowToList, rowToSortedList, srcREmpty, srcRowListItem, srcTypeApp, srcTypeConstructor, srcTypeVar)
+import Language.PureScript.Types (RowListItem(..), SourceType, Type(..), everythingOnTypes, everywhereOnTypes, isREmpty, quantify, rowFromList, rowToList, rowToSortedList, srcREmpty, srcRowListItem, srcTypeApp, srcTypeConstructor, srcTypeVar)
 
 data Call = Call
   { site :: SourceSpan
@@ -57,8 +61,20 @@ data NpmReply
   = Checked Text [CheckedCall]
   | Failed [(Int, Text)]
 
--- | The result, unless it is opaque, and the inputs of every callback.
-data CheckedCall = CheckedCall (Maybe SourceType) [Maybe [SourceType]]
+data Helper = EitherOut | EitherIn | MaybeOut | MaybeIn
+  deriving (Eq, Ord, Show)
+
+instance A.FromJSON Helper where
+  parseJSON = A.withText "helper" $ \case
+    "eitherOut" -> pure EitherOut
+    "eitherIn" -> pure EitherIn
+    "maybeOut" -> pure MaybeOut
+    "maybeIn" -> pure MaybeIn
+    other -> fail $ "unknown helper " <> T.unpack other
+
+-- | The result, unless it is opaque, the inputs of every callback, and any
+-- PureScript constructor/eliminator helpers the adapter expects.
+data CheckedCall = CheckedCall (Maybe SourceType) [Maybe [SourceType]] [Helper]
 
 instance A.FromJSON NpmReply where
   parseJSON = A.withObject "reply" $ \o -> o .: "tag" >>= \case
@@ -68,7 +84,10 @@ instance A.FromJSON NpmReply where
 
 instance A.FromJSON CheckedCall where
   parseJSON = A.withObject "call" $ \o ->
-    CheckedCall <$> (o .: "result" >>= result) <*> (o .: "callbacks" >>= traverse (traverse (traverse named)))
+    CheckedCall
+      <$> (o .: "result" >>= result)
+      <*> (o .: "callbacks" >>= traverse (traverse (traverse named)))
+      <*> (o .:? "helpers" .!= [])
     where
     result o = o .: "tag" >>= \case
       "Opaque" -> pure Nothing
@@ -79,12 +98,12 @@ resultType tag o = case tag of
   "Unit" -> pure unitType
   "Uint8Array" -> pure uint8ArrayType
   "Foreign" -> pure foreignType
-  "nullable" -> srcTypeApp nullableType <$> (o .: "value" >>= nested)
+  "maybe" -> srcTypeApp maybeType <$> (o .: "value" >>= nested)
   "array" -> srcTypeApp tyArray <$> (o .: "item" >>= nested)
   "promise" -> srcTypeApp promiseType <$> (o .: "value" >>= nested)
   "union" -> do
     (a, b) <- o .: "members"
-    srcTypeApp . srcTypeApp unionType <$> nested a <*> nested b
+    srcTypeApp . srcTypeApp eitherType <$> nested a <*> nested b
   "record" -> recordType <$> (o .: "fields" >>= traverse (traverse nested))
   _ -> named tag
   where
@@ -98,11 +117,12 @@ named name = maybe (fail $ "unknown type " <> T.unpack name) pure $ lookup name 
 primitives :: [(SourceType, Text)]
 primitives = [(tyInt, "Int"), (tyNumber, "Number"), (tyString, "String"), (tyBoolean, "Boolean")]
 
-unitType, effectType, promiseType, unionType, foreignType, nullableType, arrayViewType, uint8Type, uint8ArrayType, uint8ArraySynonym :: SourceType
+unitType, effectType, promiseType, eitherType, maybeType, foreignType, nullableType, arrayViewType, uint8Type, uint8ArrayType, uint8ArraySynonym :: SourceType
 unitType = typeFrom "Data.Unit" "Unit"
 effectType = typeFrom "Effect" "Effect"
-promiseType = typeFrom "JS.Npm" "Promise"
-unionType = typeFrom "JS.Npm" "JSUnion"
+promiseType = typeFrom "Control.Promise" "Promise"
+eitherType = typeFrom "Data.Either" "Either"
+maybeType = typeFrom "Data.Maybe" "Maybe"
 foreignType = typeFrom "Foreign" "Foreign"
 nullableType = typeFrom "Data.Nullable" "Nullable"
 arrayViewType = typeFrom "Data.ArrayBuffer.Types" "ArrayView"
@@ -116,12 +136,88 @@ typeFrom mn = srcTypeConstructor . Qualified (ByModuleName (ModuleName mn)) . Pr
 npmError :: SourceSpan -> Text -> MultipleErrors
 npmError ss = errorMessage' ss . NpmImportError
 
+boundaryPackages :: M.Map ModuleName Text
+boundaryPackages = M.fromList
+  [ (ModuleName "Effect", "effect")
+  , (ModuleName "Data.Unit", "prelude")
+  , (ModuleName "Control.Promise", "aff-promise")
+  , (ModuleName "Data.Either", "either")
+  , (ModuleName "Data.Maybe", "maybe")
+  , (ModuleName "Data.Nullable", "nullable")
+  , (ModuleName "Foreign", "foreign")
+  , (ModuleName "Data.ArrayBuffer.Types", "arraybuffer-types")
+  ]
+
+npmBoundaryModules :: [ModuleName]
+npmBoundaryModules = M.keys boundaryPackages
+
+lazyBoundaryModules :: [ModuleName]
+lazyBoundaryModules = [ModuleName "Effect", ModuleName "Control.Promise"]
+
 hasNpmImports :: Module -> Bool
 hasNpmImports (Module _ _ _ decls _) = any npm decls
   where
   npm (ExternDeclaration _ _ _ source) = source /= CompanionModule
   npm NpmImportDeclaration{} = True
   npm _ = False
+
+hasLazyImports :: Module -> Bool
+hasLazyImports (Module _ _ _ decls _) = any isLazy decls
+  where
+  isLazy (ImportDeclaration _ _ LazyImport _) = True
+  isLazy _ = False
+
+-- | Boundary modules that may be referenced by compiler-synthesized types or
+-- runtime adapters for npm or lazy imports, filtered to those present in the
+-- current compilation set. Never adds edges from a boundary module itself.
+implicitBoundaryModules :: S.Set ModuleName -> Module -> [ModuleName]
+implicitBoundaryModules available m@(Module _ _ mn _ _)
+  | M.member mn boundaryPackages = []
+  | otherwise =
+      let needed = (if hasNpmImports m then npmBoundaryModules else [])
+                <> (if hasLazyImports m then lazyBoundaryModules else [])
+      in filter (`S.member` available) (S.toList (S.fromList needed))
+
+referencedBoundaryModules :: SourceType -> S.Set ModuleName
+referencedBoundaryModules = everythingOnTypes (<>) $ \case
+  TypeConstructor _ (Qualified (ByModuleName mn) _) | M.member mn boundaryPackages -> S.singleton mn
+  _ -> S.empty
+
+helperModules :: [Helper] -> S.Set ModuleName
+helperModules = S.fromList . map (\case
+  EitherOut -> ModuleName "Data.Either"
+  EitherIn -> ModuleName "Data.Either"
+  MaybeOut -> ModuleName "Data.Maybe"
+  MaybeIn -> ModuleName "Data.Maybe")
+
+checkBoundaryTypes :: MonadError MultipleErrors m => Environment -> SourceSpan -> SourceType -> [Helper] -> m ()
+checkBoundaryTypes env pos ty helpers = do
+  let tyCtors = everythingOnTypes (<>) (\case
+        TypeConstructor _ q@(Qualified (ByModuleName mn) name) | M.member mn boundaryPackages -> S.singleton (q, mn, runProperName name)
+        _ -> S.empty) ty
+  for_ tyCtors $ \(q, mn, name) ->
+    unless (M.member q (types env)) $
+      missing mn name
+  for_ helpers $ \case
+    EitherOut -> do
+      checkCtor (ModuleName "Data.Either") "Left"
+      checkCtor (ModuleName "Data.Either") "Right"
+    EitherIn -> checkVal (ModuleName "Data.Either") "either"
+    MaybeOut -> do
+      checkCtor (ModuleName "Data.Maybe") "Nothing"
+      checkCtor (ModuleName "Data.Maybe") "Just"
+    MaybeIn -> checkVal (ModuleName "Data.Maybe") "maybe"
+  where
+  checkCtor mn name =
+    unless (M.member (Qualified (ByModuleName mn) (ProperName name)) (dataConstructors env)) $
+      missing mn name
+  checkVal mn name =
+    unless (M.member (Qualified (ByModuleName mn) (Ident name)) (names env)) $
+      missing mn name
+  missing mn name =
+    let pkg = M.findWithDefault (runModuleName mn) mn boundaryPackages
+    in throwError . npmError pos $
+      "This call requires " <> runModuleName mn <> "." <> name <> " (from package '" <> pkg <> "'), which is not in your dependencies."
 
 -- | Replace every direct call and qualified npm property read by its private
 -- binding. '$' cannot occur in a source identifier.
@@ -202,14 +298,73 @@ signature callbacks ret = quantify . foldr function ret $ zipWith argument' [0 :
       Just [] -> function unitType var
       Just inputs -> foldr function var inputs
 
+rawIdent :: Ident -> Ident
+rawIdent name = Ident ("$raw_" <> runIdent name)
+
+prependHelpers :: SourceSpan -> [Helper] -> SourceType -> SourceType
+prependHelpers pos helpers = go
+  where
+  go (ForAll ann vis var kind ty scope) = ForAll ann vis var kind (go ty) scope
+  go body = foldr (helperType pos) body helpers
+
+helperType :: SourceSpan -> Helper -> SourceType -> SourceType
+helperType pos helper rest = ((pos, []) <$) $ case helper of
+  EitherOut ->
+    let l = srcTypeVar "$l"
+        r = srcTypeVar "$r"
+        e = srcTypeApp (srcTypeApp eitherType l) r
+    in function (quantify (function l e)) (function (quantify (function r e)) rest)
+  EitherIn ->
+    let l = srcTypeVar "$l"
+        r = srcTypeVar "$r"
+        c = srcTypeVar "$c"
+        e = srcTypeApp (srcTypeApp eitherType l) r
+    in function (quantify (function (function l c) (function (function r c) (function e c)))) rest
+  MaybeOut ->
+    let a = srcTypeVar "$a"
+        mb = srcTypeApp maybeType a
+    in function (quantify mb) (function (quantify (function a mb)) rest)
+  MaybeIn ->
+    let a = srcTypeVar "$a"
+        b = srcTypeVar "$b"
+        mb = srcTypeApp maybeType a
+    in function (quantify (function b (function (function a b) (function mb b)))) rest
+
+helperExprs :: SourceSpan -> Helper -> [Expr]
+helperExprs pos = \case
+  EitherOut ->
+    [ Constructor pos (Qualified (ByModuleName (ModuleName "Data.Either")) (ProperName "Left"))
+    , Constructor pos (Qualified (ByModuleName (ModuleName "Data.Either")) (ProperName "Right"))
+    ]
+  EitherIn ->
+    [ Var pos (Qualified (ByModuleName (ModuleName "Data.Either")) (Ident "either")) ]
+  MaybeOut ->
+    [ Constructor pos (Qualified (ByModuleName (ModuleName "Data.Maybe")) (ProperName "Nothing"))
+    , Constructor pos (Qualified (ByModuleName (ModuleName "Data.Maybe")) (ProperName "Just"))
+    ]
+  MaybeIn ->
+    [ Var pos (Qualified (ByModuleName (ModuleName "Data.Maybe")) (Ident "maybe")) ]
+
+wrapBinding :: ModuleName -> SourceAnn -> Ident -> SourceType -> [Helper] -> [Declaration]
+wrapBinding _ ann name sig [] = [ExternDeclaration ann name sig NpmAdapter]
+wrapBinding mn ann@(pos, _) name sig helpers =
+  let raw = rawIdent name
+      rawSig = prependHelpers pos helpers sig
+      expr = foldl App (Var pos (Qualified (ByModuleName mn) raw)) (concatMap (helperExprs pos) helpers)
+  in [ ExternDeclaration (pos, []) raw rawSig NpmAdapter
+     , ValueDecl ann name Public [] [MkUnguarded (TypedValue True expr sig)]
+     ]
+
 -- | Check the npm imports and calls of a desugared module. Returns it with
--- concrete signatures, the adapters to emit and the imports they need.
+-- concrete signatures, the adapters to emit, the imports they keep used, and
+-- the boundary modules referenced by generated signatures and adapters.
 resolveNpm
   :: MonadError MultipleErrors m
-  => (Module -> m Module)
+  => Environment
+  -> (Module -> m Module)
   -> ([A.Value] -> m (Either Text NpmReply))
-  -> [Call] -> Module -> m (Module, Maybe Text, UsedImports)
-resolveNpm infer check candidates desugared = do
+  -> [Call] -> Module -> m (Module, Maybe Text, UsedImports, S.Set ModuleName)
+resolveNpm env infer check candidates desugared = do
   (m@(Module ss comments mn ds exps), calls, reference) <- linkCalls candidates desugared
   inferred <- if null calls then pure m else infer m
   let args = argumentsByName calls inferred
@@ -219,23 +374,40 @@ resolveNpm infer check candidates desugared = do
     (declared, values) <- describe pos $ case output of
       TypeApp _ eff ret | eff == effectType -> (ret,) <$> traverse dataType inputs
       _ -> Left $ "Unsupported type " <> pretty ty <> ". An npm import must return Effect, such as Int -> Effect String."
-    pure (declared, (pos, request name name (package' package) values))
-  case direct <> map snd imports of
-    [] -> pure (m, Nothing, M.empty)
+    pure (declared, name, ty, (pos, request name name (package' package) values))
+  case direct <> map (\(_, _, _, req) -> req) imports of
+    [] -> pure (m, Nothing, M.empty, S.empty)
     sites@((pos, _) : _) -> check (map snd sites) >>= \case
       Left message -> throwError $ npmError pos message
       Right (Failed errors) -> throwError $ foldMap (\(i, message) -> npmError (fst (sites !! i)) message) errors
       Right (Checked js checked) -> do
         let (called, imported) = splitAt (length calls) checked
-            (signatures, objects) = foldMap (uncurry (resolve mn)) (zip calls called)
-            concrete (ExternDeclaration ann name _ NpmAdapter) = ExternDeclaration ann name (signatures M.! name) NpmAdapter
-            concrete d = d
-        zipWithM_ matches imports imported
-        pure (Module ss comments mn (objects <> map concrete ds) exps, Just js, if null calls then M.empty else supportImports ds)
+            (signatures, objects, callBoundary) = foldMap (uncurry (resolve mn)) (zip calls called)
+            importEntries = M.fromList
+              [ (name, (ty, helpers))
+              | ((_, name, ty, _), CheckedCall _ _ helpers) <- zip imports imported
+              ]
+            importBoundary = foldMap (\((_, _, ty, _), CheckedCall _ _ helpers) ->
+              referencedBoundaryModules ty <> helperModules helpers) (zip imports imported)
+            usedBoundary = callBoundary <> importBoundary
+        for_ (zip calls called) $ \(c, CheckedCall _ _ helpers) ->
+          let (sig, _) = signatures M.! c.binding
+          in checkBoundaryTypes env c.site sig helpers
+        zipWithM_ (\entry@(_, _, ty, (impPos, _)) cc@(CheckedCall _ _ helpers) ->
+          matches entry cc *> checkBoundaryTypes env impPos ty helpers) imports imported
+        let concrete (ExternDeclaration ann name _ NpmAdapter) =
+              let (sig, helpers) = signatures M.! name
+              in wrapBinding mn ann name sig helpers
+            concrete d@(ExternDeclaration ann name _ NpmPackage{}) =
+              case M.lookup name importEntries of
+                Just (ty, helpers@(_ : _)) -> wrapBinding mn ann name ty helpers
+                _ -> [d]
+            concrete d = [d]
+        pure (Module ss comments mn (objects <> concatMap concrete ds) exps, Just js, supportImports usedBoundary ds, usedBoundary)
   where
   describe pos = either (throwError . npmError pos) pure
 
-  matches (declared, (pos, _)) (CheckedCall actual _) = unless (fmap normalize actual == Just (normalize declared)) . throwError . npmError pos $
+  matches (declared, _, _, (pos, _)) (CheckedCall actual _ _) = unless (fmap normalize actual == Just (normalize declared)) . throwError . npmError pos $
     "TypeScript infers " <> maybe "a library object" pretty actual <> " for the result, which is not " <> pretty declared <> "."
 
   normalize = everywhereOnTypes $ \case
@@ -245,21 +417,24 @@ resolveNpm infer check candidates desugared = do
 
   -- An opaque result has a private nominal type, so PureScript's own export
   -- check keeps it inside the module.
-  resolve mn c (CheckedCall actual callbacks) =
+  resolve mn c (CheckedCall actual callbacks helpers) =
     let name = ProperName $ "$NpmObject" <> T.drop 8 (runIdent c.binding)
         object = (srcTypeConstructor (Qualified (ByModuleName mn) name), [ExternDataDeclaration (c.site, []) name kindType])
         (ret, objects) = maybe object (, []) actual
         receiver = case c.target of { Method _ -> [Nothing]; Package _ -> []; PackageRead _ _ -> [] }
-    in (M.singleton c.binding $ (c.site, []) <$ signature (receiver <> callbacks) (srcTypeApp effectType ret), objects)
+        sig = (c.site, []) <$ signature (receiver <> callbacks) (srcTypeApp effectType ret)
+        boundary = referencedBoundaryModules sig <> helperModules helpers
+    in (M.singleton c.binding (sig, helpers), objects, boundary)
 
 -- | Generated signatures bypass name resolution, so their types would look
--- like unused imports.
-supportImports :: [Declaration] -> UsedImports
-supportImports decls = M.fromListWith (<>)
+-- like unused imports when a module explicitly imports them.
+supportImports :: S.Set ModuleName -> [Declaration] -> UsedImports
+supportImports usedBoundary decls = M.fromListWith (<>)
   [ (origin, [Qualified (maybe ByNullSourcePos ByModuleName alias) (TyName name)])
   | ImportDeclaration _ origin _ alias <- decls
+  , S.member origin usedBoundary
   , TypeConstructor _ (Qualified (ByModuleName from) name) <-
-      [effectType, promiseType, unionType, foreignType, nullableType, arrayViewType, uint8Type, uint8ArraySynonym]
+      [effectType, unitType, promiseType, eitherType, maybeType, foreignType, nullableType, arrayViewType, uint8Type, uint8ArraySynonym]
   , origin == from
   ]
 
@@ -391,13 +566,17 @@ dataType ty
   | ty == uint8ArrayType || ty == uint8ArraySynonym = pure $ tagged "uint8array" []
   | TypeApp _ nullable inner <- ty, nullable == nullableType =
       (\described -> tagged "nullable" ["value" .= described]) <$> dataType inner
+  | TypeApp _ mb inner <- ty, mb == maybeType =
+      (\described -> tagged "maybe" ["value" .= described]) <$> dataType inner
+  | TypeApp _ (TypeApp _ eith l) r <- ty, eith == eitherType =
+      (\dl dr -> tagged "either" ["left" .= dl, "right" .= dr]) <$> dataType l <*> dataType r
   | TypeApp _ array item <- ty, array == tyArray = (\described -> tagged "array" ["item" .= described]) <$> dataType item
   | TypeApp _ promise settled <- ty, promise == promiseType =
       (\described -> tagged "promise" ["value" .= described]) <$> if settled == unitType then pure A.Null else dataType settled
   | TypeApp _ rec row <- ty, rec == tyRecord, (items, rest) <- rowToList row, isREmpty rest =
       record [(runLabel i.rowListLabel, i.rowListType) | i <- items] dataType
   | otherwise = Left $ "Unsupported argument type " <> pretty ty
-      <> ". Use Int, Number, String, Boolean, Uint8Array, Foreign, or a nullable, array, closed record or promise of these. If the type is not determined, annotate the argument, such as (input :: String)."
+      <> ". Use Int, Number, String, Boolean, Uint8Array, Foreign, or a Maybe, Nullable, Either, array, closed record or promise of these. If the type is not determined, annotate the argument, such as (input :: String)."
 
 -- | An input without a type gets the one the library passes. The result may be
 -- such an input, as in @\\x -> x@.
@@ -427,7 +606,7 @@ pretty :: SourceType -> Text
 pretty = T.stripEnd . T.pack . prettyPrintType maxBound
 
 memberNames :: [Call] -> M.Map Ident Ident
-memberNames calls = M.fromList [(c.binding, displayName c) | c <- calls]
+memberNames calls = M.fromList $ concatMap (\c -> let d = displayName c in [(c.binding, d), (rawIdent c.binding, d)]) calls
   where
   displayName c = case c.target of
     PackageRead _ path@(_ : _) -> Ident $ T.intercalate "." (runIdent c.member : path)

@@ -1,7 +1,7 @@
 // Run with the fork's purs, like native.test.mjs. Lazy imports need no worker.
 import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { test } from "node:test"
 import { pathToFileURL } from "node:url"
@@ -28,9 +28,13 @@ next' = (_ + 1)
 unId :: Id -> Int
 unId (Id n) = n
 `
+const promiseModule = `module Control.Promise where
+foreign import data Promise :: Type -> Type
+type role Promise representational
+`
 const header = `module Main where
+import Control.Promise (Promise)
 import Effect (Effect)
-import JS.Npm (Promise)
 import lazy Heavy as Heavy
 `
 
@@ -38,10 +42,11 @@ function workspace(t) {
   const cwd = mkdtempSync(join(import.meta.dirname, "native-test-"))
   t.after(() => rmSync(cwd, { recursive: true, force: true }))
   writeFileSync(join(cwd, "Heavy.purs"), heavy)
-  function compile(main) {
+  writeFileSync(join(cwd, "Control.Promise.purs"), promiseModule)
+  function compile(main, codegen = "js,docs,corefn") {
     writeFileSync(join(cwd, "Main.purs"), main)
-    const { stdout, stderr } = spawnSync(process.env.PURS || "purs", ["compile", "--json-errors", "--codegen", "js,docs,corefn", "*.purs",
-      join(import.meta.dirname, "support/JS/Npm.purs"), ...dependencies], { cwd, encoding: "utf8" })
+    const { stdout, stderr } = spawnSync(process.env.PURS || "purs", ["compile", "--json-errors", "--codegen", codegen, "*.purs",
+      ...dependencies], { cwd, encoding: "utf8" })
     assert.ok(stdout.trim(), stderr)
     const { errors, warnings } = JSON.parse(stdout)
     const own = warnings.filter(({ filename }) => filename.endsWith("Main.purs"))
@@ -82,4 +87,18 @@ test("warns when constructors or instances load the module anyway", t => {
   assert.deepEqual(warnings("import Prelude (show)\n" + square + "text :: Heavy.Shape -> String\ntext = show\n"), [["LazyImportNotSplit", 4]])
   assert.deepEqual(warnings(square + "match :: Heavy.Shape -> Int\nmatch (Heavy.Circle r) = r\nmatch _ = 0\n"), [["LazyImportNotSplit", 4]])
   assert.deepEqual(warnings(square + "id' :: Int -> Heavy.Id\nid' n = Heavy.Id n\n"), [])
+})
+
+test("lazy imports need no boilerplate Effect/Promise imports and emit foreign.js under --codegen corefn", async t => {
+  const { compile, path } = workspace(t)
+  const minimal = `module Main where
+import lazy Heavy as Heavy
+area = Heavy.area
+`
+  assert.deepEqual(compile(minimal, "corefn").filter(({ code }) => code !== "MissingTypeDeclaration"), [])
+  assert.equal(existsSync(path("Main", "foreign.js")), true)
+  assert.match(readFileSync(path("Main", "foreign.js"), "utf8"), /import\("\.\.\/Heavy\/index\.js"\)/)
+  assert.deepEqual(compile(minimal, "js").filter(({ code }) => code !== "MissingTypeDeclaration"), [])
+  const main = await import(pathToFileURL(path("Main", "index.js")).href)
+  assert.equal(typeof (await main.area()), "function")
 })

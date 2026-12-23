@@ -189,3 +189,13 @@ test("an IDE rebuild cannot make a later CLI build skip npm verification", async
   assert.equal(errors[0].errorCode, "NpmImportError")
   assert.equal(errors[0].position.startLine, 6)
 })
+
+test("IDE rebuild resolves compiler-synthesized Effect without boilerplate imports", async t => {
+  const { ok } = await fixture(t)
+  const minimal = `module Main where
+import npm "fixture" as Lib
+
+read = Lib.read("Ada")
+`
+  await ok("rebuild", buffer(minimal))
+})

@@ -33,15 +33,15 @@ import Data.Map qualified as M
 import Data.Set qualified as S
 import Data.Text qualified as T
 import Debug.Trace (traceMarkerIO)
-import Language.PureScript.AST (Declaration(..), ErrorMessageHint(..), ForeignSource(..), Module(..), SourceSpan(..), getModuleName, getModuleSourceSpan, importPrim)
+import Language.PureScript.AST (Declaration(..), ErrorMessageHint(..), ForeignSource(..), ImportDeclarationType(..), Module(..), SourceSpan(..), getModuleName, getModuleSourceSpan, importPrim)
 import Language.PureScript.Crash (internalError)
 import Language.PureScript.CST qualified as CST
 import Language.PureScript.Docs.Convert qualified as Docs
 import Language.PureScript.Environment (initEnvironment)
 import Language.PureScript.Errors (MultipleErrors, SimpleErrorMessage(..), addHint, defaultPPEOptions, errorMessage', errorMessage'', prettyPrintMultipleErrors, warnAndRethrow)
-import Language.PureScript.Externs (ExternsFile, applyExternsFileToEnvironment, moduleToExternsFile)
+import Language.PureScript.Externs (ExternsFile(..), ExternsImport(..), applyExternsFileToEnvironment, moduleToExternsFile)
 import Language.PureScript.Linter (Name(..), lint, lintImports)
-import Language.PureScript.ModuleDependencies (DependencyDepth(..), moduleSignature, sortModules)
+import Language.PureScript.ModuleDependencies (DependencyDepth(..), ModuleSignature(..), moduleSignature, sortModules)
 import Language.PureScript.Names (ModuleName, isBuiltinModuleName, runModuleName)
 import Language.PureScript.Renamer (renameInModule)
 import Language.PureScript.Sugar (Env, collapseBindingGroups, createBindingGroups, desugar, desugarCaseGuards, externsEnv, primEnv)
@@ -52,7 +52,7 @@ import Language.PureScript.Make.Cache qualified as Cache
 import Language.PureScript.Make.Actions as Actions
 import Language.PureScript.Make.Monad as Monad
 import Language.PureScript.Make.Lazy (lazyNames, lowerLazyImports, resolveLazyImports, warnStaticUses)
-import Language.PureScript.Make.Npm (hasNpmImports, lowerCalls, memberNames, resolveNpm, restoreNames)
+import Language.PureScript.Make.Npm (hasNpmImports, implicitBoundaryModules, lowerCalls, memberNames, resolveNpm, restoreNames)
 import Language.PureScript.CoreFn qualified as CF
 import System.Directory (doesFileExist)
 import System.FilePath (replaceExtension)
@@ -99,15 +99,15 @@ rebuildModuleWithIndex MakeActions{..} exEnv externs m@(Module (SourceSpan fileN
       withPrim = importPrim lowered
   lint withPrim
 
-  ((Module ss coms _ elaborated exps, env', foreignJs), nextVar) <- runSupplyT 0 $ do
+  ((Module ss coms _ elaborated exps, env', foreignJs, boundaryModules), nextVar) <- runSupplyT 0 $ do
     (desugared, (exEnv', usedImports)) <- runStateT (desugar externs withPrim) (exEnv, mempty)
     let modulesExports = (\(_, _, exports) -> exports) <$> exEnv'
         typeCheck modl = warnAndRethrow (restoreNames names) $
           runStateT (typeCheckModule modulesExports modl) $ emptyCheckState env
         inferArguments = censor (const mempty) . fmap fst . typeCheck
-    (loaded, lazyJs, lazyUses) <- resolveLazyImports modulesExports env lazyValues desugared
+    (loaded, lazyJs, lazyUses, lazyBoundary) <- resolveLazyImports modulesExports env lazyValues desugared
     let sourceFile = if null fileName then Nothing else Just fileName
-    (resolved, npmJs, npmTypes) <- resolveNpm inferArguments (lift . checkNpm moduleName sourceFile) npmCalls loaded
+    (resolved, npmJs, npmTypes, npmBoundary) <- resolveNpm env inferArguments (lift . checkNpm moduleName sourceFile) npmCalls loaded
     (checked, CheckState{..}) <- typeCheck resolved
     let usedImports' = foldl' (flip $ \(fromModuleName, newtypeCtorName) ->
           M.alter (Just . (fmap DctorName newtypeCtorName :) . fold) fromModuleName) (M.unionsWith (<>) [lazyUses, npmTypes, usedImports]) checkConstructorImportsForCoercible
@@ -115,7 +115,7 @@ rebuildModuleWithIndex MakeActions{..} exEnv externs m@(Module (SourceSpan fileN
     -- known which newtype constructors are used to solve Coercible
     -- constraints in order to not report them as unused.
     censor (addHint (ErrorInModule moduleName)) $ lintImports checked exEnv' usedImports'
-    return (checked, checkEnv, lazyJs <> npmJs)
+    return (checked, checkEnv, lazyJs <> npmJs, lazyBoundary <> npmBoundary)
 
   -- desugar case declarations *after* type- and exhaustiveness checking
   -- since pattern guards introduces cases which the exhaustiveness checker
@@ -128,7 +128,10 @@ rebuildModuleWithIndex MakeActions{..} exEnv externs m@(Module (SourceSpan fileN
       corefn = CF.moduleToCoreFn env' mod'
       (optimized, nextVar'') = runSupply nextVar' $ CF.optimizeCoreFn corefn
       (renamedIdents, renamed) = renameInModule optimized
-      exts = moduleToExternsFile mod' env' renamedIdents
+      baseExts = moduleToExternsFile mod' env' renamedIdents
+      explicitImps = S.fromList [imp | ExternsImport imp _ _ <- efImports baseExts]
+      extraImps = [ExternsImport imp (Explicit []) Nothing | imp <- S.toList boundaryModules, S.notMember imp explicitImps]
+      exts = baseExts { efImports = efImports baseExts <> extraImps }
   censor (addHint (ErrorInModule moduleName)) $ warnStaticUses m renamed
   ffiCodegen foreignJs renamed { CF.moduleForeign = [name | ExternDeclaration _ name _ CompanionModule <- elaborated] }
 
@@ -160,7 +163,13 @@ make ma@MakeActions{..} ms = do
   checkModuleNames
   cacheDb <- readCacheDb
 
-  (sorted, graph) <- sortModules Transitive (moduleSignature . CST.resPartial) ms
+  let available = S.fromList $ map (getModuleName . CST.resPartial) ms
+      makeSignature m =
+        let sig = moduleSignature m
+            existing = S.fromList (map fst (sigImports sig))
+            implicit = [imp | imp <- implicitBoundaryModules available m, S.notMember imp existing]
+        in sig { sigImports = sigImports sig <> map (, sigSourceSpan sig) implicit }
+  (sorted, graph) <- sortModules Transitive (makeSignature . CST.resPartial) ms
 
   (buildPlan, newCacheDb) <- BuildPlan.construct ma cacheDb (sorted, graph)
 
